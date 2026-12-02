@@ -1,0 +1,93 @@
+cabal-version:      3.4
+name:               strict
+version:            0.1.0.0
+synopsis:           Syntactic Type-checker for Relational Inference, Collocation, and Terminology
+description:
+  STRICT is a static type-and-effect analyzer and discourse linter for technical
+  English prose. It models technical prose via a sort-refined Combinatory Categorial
+  Grammar (CCG) equipped with graded witness obligations, Pustejovsky-style
+  selectional subtyping and coercion, Discourse Representation Structures (DRS)
+  with Grosz-Joshi-instein Centering Theory and Roberts' Question Under Discussion
+  (QUD) negation licensing, Barzilay-Lapata Entity Grids, Stalnakerian/Gricean
+  conditional non-vacuity checks, and section-tree partition metrics.
+license:            MIT
+build-type:         Simple
+
+common warnings
+  ghc-options:
+    -Wall
+    -Wcompat
+    -Wincomplete-uni-patterns
+    -Wincomplete-record-updates
+    -Wredundant-constraints
+  default-language: GHC2021
+  default-extensions:
+    OverloadedStrings
+    DerivingStrategies
+    LambdaCase
+    RecordWildCards
+
+library
+  import:           warnings
+  hs-source-dirs:   src
+  exposed-modules:
+    Strict.Types.Span
+    Strict.Semantics.Sort
+    Strict.Semantics.TCL
+    Strict.Semantics.LogicalForm
+    Strict.Env.SymbolTable
+    Strict.Env.Harvester
+    Strict.Markdown.CommonMark
+    Strict.Lexicon.Supertagger
+    Strict.Syntax.Quotation
+    Strict.Syntax.CCG
+    Strict.Syntax.ChartNF
+    Strict.Syntax.ShiftReduce
+    Strict.Discourse.CenteringQUD
+    Strict.Discourse.EntityGrid
+    Strict.Pragmatics.Informativeness
+    Strict.Structure.SectionTree
+    Strict.Diagnostics.Render
+    Strict.Pipeline
+  build-depends:
+    base                  >= 4.18 && < 5,
+    array                 >= 0.5,
+    bytestring            >= 0.11,
+    commonmark            >= 0.2,
+    commonmark-extensions >= 0.2,
+    containers            >= 0.6,
+    deepseq               >= 1.4,
+    directory             >= 1.3,
+    filepath              >= 1.4,
+    mtl                   >= 2.2,
+    parsec                >= 3.1,
+    text                  >= 2.0,
+    time                  >= 1.11,
+    transformers          >= 0.5
+
+executable strict
+  import:           warnings
+  main-is:          Main.hs
+  hs-source-dirs:   app
+  ghc-options:      -O2 -threaded -rtsopts
+  build-depends:
+    base >= 4.18 && < 5,
+    bytestring,
+    containers,
+    directory,
+    filepath,
+    strict,
+    text,
+    time
+
+test-suite strict-test
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test
+  main-is:          Spec.hs
+  build-depends:
+    base >= 4.18 && < 5,
+    bytestring,
+    containers,
+    strict,
+    text

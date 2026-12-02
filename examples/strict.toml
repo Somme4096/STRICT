@@ -1,0 +1,8 @@
+# Project terminology signature overrides for STRICT
+[terms]
+HttpRouter = "Endpoint"
+UserEndpoint = "Endpoint"
+RingBuffer = "Container"
+PayloadCodec = "Component"
+ErrNotFound = "Fault"
+ErrInvalidSchema = "Fault"
