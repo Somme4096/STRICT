@@ -1,0 +1,194 @@
+-- | Rule catalog listing (`strict rules`) and detailed formal explanations
+-- (`strict explain <CODE|SLUG>`).
+module Strict.Diagnostics.Explain
+  ( renderRulesTable
+  , renderRuleExplanation
+  ) where
+
+import Data.Text (Text)
+import qualified Data.Text as T
+import Strict.Config (RulePolicy, effectiveLintLevel, renderLintLevel)
+import Strict.Types.Span
+
+-- | Render a formatted table of all 21 STRICT diagnostic rules ordered by
+-- architectural immutability band (`E0xx`..`E5xx`) and active enforcement level.
+renderRulesTable :: RulePolicy -> Text
+renderRulesTable rp =
+  T.unlines $
+    [ "STRICT Diagnostic Rules (ordered from immutable axioms to statistical heuristics)"
+    , ""
+    , T.justifyLeft 6 ' ' "Code"
+      <> T.justifyLeft 28 ' ' "Slug"
+      <> T.justifyLeft 8 ' ' "Level"
+      <> T.justifyLeft 11 ' ' "Stability"
+      <> T.justifyLeft 13 ' ' "Pillar"
+      <> "Formal Rule"
+    , T.replicate 100 "-"
+    ]
+    <> concatMap renderBand bands
+  where
+    bands :: [(Text, Text, Pillar)]
+    bands =
+      [ ("E0xx", "Environment & Signature Axioms", PillarEnvironment)
+      , ("E1xx", "Surface Syntax, Quotation & CCG Parsing", PillarSyntax)
+      , ("E2xx", "Closed-World Terminology & Reference", PillarTerminology)
+      , ("E3xx", "Sort Lattice, TCL Animacy & Graded Coeffects", PillarCollocation)
+      , ("E4xx", "Clause Pragmatics & Local Discourse Coherence", PillarRelational)
+      , ("E5xx", "Document-Tree Macro-Structure & Metrics", PillarStructure)
+      ]
+
+    renderBand (bandCode, bandTitle, pil) =
+      let rules = [c | c <- allLintCodes, lintPillar c == pil]
+      in [ ""
+         , "# " <> bandCode <> " -- " <> bandTitle
+         ]
+         <> [ T.justifyLeft 6 ' ' (lintCodeTag c)
+              <> T.justifyLeft 28 ' ' (lintCodeSlug c)
+              <> T.justifyLeft 8 ' ' (renderLintLevel (effectiveLintLevel rp c))
+              <> T.justifyLeft 11 ' ' (stabilityName (lintStability c))
+              <> T.justifyLeft 13 ' ' (pillarName (lintPillar c))
+              <> lintFormalRule c
+            | c <- rules
+            ]
+
+-- | Render detailed formal documentation for a rule code, slug, or band.
+renderRuleExplanation :: Text -> Either Text Text
+renderRuleExplanation query = do
+  codes <- parseLintSelector query
+  pure $ T.intercalate ("\n" <> T.replicate 78 "=" <> "\n\n") (map renderOne codes)
+
+renderOne :: LintCode -> Text
+renderOne c =
+  let (rationale, badEx, goodEx) = ruleDetails c
+      sevStr = case lintDefaultSeverity c of
+        SevError   -> "error"
+        SevWarning -> "warning"
+        SevInfo    -> "info"
+  in T.unlines
+       [ lintCodeTag c <> " (" <> lintCodeSlug c <> ")"
+       , "  Band      : " <> lintBand c <> " (" <> pillarName (lintPillar c) <> ")"
+       , "  Stability : " <> stabilityName (lintStability c) <> "  |  Default level: " <> sevStr
+       , "  Rule      : " <> lintFormalRule c
+       , "  Literature: " <> lintCitation c
+       , ""
+       , "Rationale:"
+       , "  " <> rationale
+       , ""
+       , "Failing example:"
+       , "  " <> badEx
+       , ""
+       , "Passing example:"
+       , "  " <> goodEx
+       , ""
+       , "Configuration & Suppression:"
+       , "  strict.toml : [rules] " <> lintCodeTag c <> " = \"allow\"   # or \"warn\" | \"deny\" | \"forbid\""
+       , "  Inline      : <!-- strict-disable-next-line " <> lintCodeTag c <> " -- reason -->"
+       ]
+
+ruleDetails :: LintCode -> (Text, Text, Text)
+ruleDetails = \case
+  E000_EmptySignature ->
+    ( "STRICT refuses to type-check documentation without an exogenous symbol signature \\Gamma_ext harvested from source code, manifests, or `strict.toml`. Inline Markdown `code` spans can never self-declare valid repository symbols."
+    , "strict check isolated.md   # when no source declarations or strict.toml exist"
+    , "strict init && strict check --repo . docs/spec.md"
+    )
+  E101_QuotationalAbuse ->
+    ( "Enforces Quinean opacity, Poplack's Free-Morpheme Constraint (no suffixing English `-s`/`'s` onto backticked identifiers), Potts 2D mixed quotation (no wrapping matrix verbs/adverbs/adjectives in backticks), Longobardi D^0 selection (`the \\`server\\``), and Heim-Percus antipresupposition."
+    , "The `server` `sends` `responses` to `HttpRouter`s."
+    , "The server sends responses to `HttpRouter` instances."
+    )
+  E102_StructuralAmbiguity ->
+    ( "Fires after Eisner (1996) normal-form pruning and SemSig alpha-quotienting when multiple genuinely non-isomorphic syntactic attachment trees (such as V-vs-N PP attachment) survive selectional sort checking."
+    , "`HttpRouter` validates the request with the token."
+    , "Using the token, `HttpRouter` validates the request."
+    )
+  E103_CodeSwitchingSaturation ->
+    ( "Implements Myers-Scotton's (1993) Matrix-Language Frame constraint for conceptual prose: warns when >= 5 disjoint (uncoordinated) inline `code` islands exceed 35% of tokens and fragment the English clause."
+    , "`HttpRouter` reads `MAX_CONNS` from `router.toml` via `--strict` into `RingBuffer` before calling `PayloadCodec`."
+    , "Move dense configuration sequences into a fenced TOML/code block or table."
+    )
+  E201_UnboundMetaphor ->
+    ( "Enforces closed-world terminology (T-Ground): architectural metaphors (`gateway`, `orchestrator`, `pipeline`) or `[lexicon] deny_terms` not grounded in \\Gamma_ext, `strict.toml`, or an appositive definition in \\Delta_def are rejected with plain-English hypernym repairs."
+    , "The gateway receives incoming requests."
+    , "`HttpRouter`, hereafter the gateway, receives incoming requests. (Or: The endpoint receives incoming requests.)"
+    )
+  E202_AliasCollision ->
+    ( "Enforces bijective referent lexicalization within a section: once a grounded symbol in \\Gamma_ext is lexicalized with one common noun, silently switching to a different unquoted synonym triggers drift warnings."
+    , "`HttpRouter` routes requests. Later, the handler drops packets (both mapping to `HttpRouter`)."
+    , "Refer to `HttpRouter` consistently by symbol or bound alias."
+    )
+  E203_DanglingAnaphor ->
+    ( "Requires every bare demonstrative (`This`, `That`) or pronoun (`it`, `they`) to find a non-empty accessible antecedent in the local Centering frontier C_f(U_{i-1})."
+    , "## Routing\\nThis ensures validity."
+    , "## Routing\\n`HttpRouter` validates payloads. This validation ensures schema compliance."
+    )
+  E204_BroadDemonstrative ->
+    ( "Follows King (2001): rejects bare discourse-deictic demonstratives (`This`, `That`) whenever C_f(U_{i-1}) exposes 2+ candidate referents plus the prior eventuality, requiring a sortally restricted complex demonstrative (`this router`)."
+    , "`HttpRouter` sends the payload to `PayloadCodec`. This ensures validity."
+    , "`HttpRouter` sends the payload to `PayloadCodec`. This codec ensures validity."
+    )
+  E301_SelectionalClash ->
+    ( "Verifies Pustejovsky-style ontological sort subsumption \\kappa_{arg} \\sqsubseteq \\kappa_{req} (and licensed qualia coercions) across modifiers and verb theta-roles."
+    , "`PayloadCodec` parses the asynchronous integer."
+    , "`PayloadCodec` parses the incoming integer."
+    )
+  E302_AnthropomorphicAnimacy ->
+    ( "Implements Asher's (2011) Type Composition Logic + Pustejovsky's (1995) Qualia Structure: stratifies animacy (`InanimatePassive < TeleoAutomaton < Somatic < Sentient`), catches psychological adverbs via lambda-percolation, licenses GL co-composition (`thread holds mutex`, `lazy evaluation`), and projects Q_C/Q_T repairs."
+    , "A directory holds files. (`HttpRouter` eagerly rejects payloads.)"
+    , "A directory contains files. (`HttpRouter` strictly rejects payloads.)"
+    )
+  E303_UnwitnessedEvaluative ->
+    ( "Treats speaker-oriented promotional modifiers (`robust`, `seamless`, `gracefully`) as graded coeffects requiring a quantitative bound (`within 5ms`, `O(1)`) or grounded mechanistic adjunct (`by retrying requests`, `via `RingBuffer``) in the minimal governing S projection."
+    , "`HttpRouter` gracefully rejects malformed requests."
+    , "`HttpRouter` gracefully rejects malformed requests within 5ms."
+    )
+  E304_UnmeasuredGradable ->
+    ( "Follows Kennedy (2007) on relative gradable predicates (`fast`, `lightweight`, `scalable`): warns unless accompanied by a quantitative threshold or asymptotic bound."
+    , "The fast router processes packets."
+    , "The router processes packets in O(1) time (< 2ms)."
+    )
+  E401_VacuousConditional ->
+    ( "Applies Stalnakerian informativeness (T-StalnakerInf): `If PrecondViolation, GenericFault_\\top` adds 0 bits over a partial function's default presupposition unless the consequent names a grounded `Fault` symbol, HTTP status, or recovery transition."
+    , "If you enter the nonexistent name, there will be an error."
+    , "If you enter a nonexistent name, `HttpRouter` raises `ErrNotFound`."
+    )
+  E402_PleonasticPredication ->
+    ( "Catches analytic cognate agent-verb tautologies (`The validator validates inputs`) lacking any synthetic oblique, quantitative, or grounded theme payload."
+    , "The validator validates inputs."
+    , "The validator checks inputs against JSON Schema within 2ms."
+    )
+  E403_ParatacticAntithesis ->
+    ( "Applies SDRT + Centering polarity sequencing: adjacent independent sentences sharing their subject center with flipped polarity (`P(x). not P(x).`) under covert parataxis must be fused with a hypotactic/contrastive connective (`whereas`, `but`, `except`)."
+    , "I do this. I don't do this."
+    , "`HttpRouter` accepts JSON, whereas `PayloadCodec` does not accept XML."
+    )
+  E404_UnlicensedNegation ->
+    ( "Enforces Horn (1989) / Roberts (1996/2012) asymmetricalist negation licensing: negative assertions \\neg P(x) require ?P or its theme in \\Delta_qud, Roothian contrastive focus (`*XML*`), a contrastive connective, or a negative-specification heading (`## Limitations`)."
+    , "## Overview\\n`HttpRouter` routes incoming packets. `PayloadCodec` does not support XML."
+    , "## Limitations\\n`PayloadCodec` does not support XML."
+    )
+  E405_RoughShift ->
+    ( "Grosz, Joshi & Weinstein (1995) Centering heuristic: warns when consecutive sentences within the same discourse segment share zero entities (`C_b = \\bot`) without an explicit rhetorical transition marker."
+    , "`HttpRouter` validates payloads. `RingBuffer` allocates bytes."
+    , "`HttpRouter` validates payloads before storing them in `RingBuffer`."
+    )
+  E406_EntityGridIncoherence ->
+    ( "Barzilay & Lapata (2008) Entity-Grid heuristic: warns within contiguous prose paragraphs of >= 3 sentences when local S/O/X transition continuity falls below 0.15 with > 75% ephemeral single-mention entities."
+    , "Three unrelated consecutive sentences each introduce distinct one-off subjects."
+    , "Maintain salient grammatical centers across contiguous sentences in a paragraph."
+    )
+  E501_SiblingOverlap ->
+    ( "Genre- & RST-typed sibling partition check: warns when homogeneous `RoleConceptual` co-peer headings duplicate domain eventualities (high Neo-Davidsonian Jaccard / low lexicalized JSD) after projecting out global H1 topics."
+    , "## Request Handling ... \\n## Packet Handling ... (with identical predications)"
+    , "Merge redundant conceptual sections or differentiate them as Lifecycle/Platform stages."
+    )
+  E502_SiblingImbalance ->
+    ( "Measures propositional Gini skew and normalized Shannon evenness across homogeneous `RoleConceptual` siblings (exempting paratext like `License` and catalogs like `Plugins`)."
+    , "One conceptual subsection has 20 assertions while its conceptual sibling has 1."
+    , "Balance conceptual sub-branches or demote minor notes into an existing section."
+    )
+  E503_PropositionalDilution ->
+    ( "Gricean Quantity density check: warns when a non-paratext, non-catalog section of >= 40 tokens has fewer than 0.025 grounded assertions per token."
+    , "A long conceptual paragraph consisting solely of unparsed boilerplate filler."
+    , "Write concise, predicate-grounded assertions referencing concrete symbols and bounds."
+    )

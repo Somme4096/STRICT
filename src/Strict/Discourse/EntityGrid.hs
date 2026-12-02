@@ -7,6 +7,7 @@ module Strict.Discourse.EntityGrid
   , renderGridCell
   , EntityGridResult (..)
   , analyzeEntityGrid
+  , analyzeEntityGridSegmented
   , renderEntityGridTable
   ) where
 
@@ -56,14 +57,78 @@ data EntityGridResult = EntityGridResult
 -- | Construct and score the Barzilay-Lapata Entity Grid for a sequence of
 -- parsed sentences in a section.
 analyzeEntityGrid :: SymbolTable -> Map Text SymbolId -> FilePath -> [SentenceLF] -> EntityGridResult
-analyzeEntityGrid symTbl boundDefs fp sentences
+analyzeEntityGrid symTbl boundDefs fp sentences =
+  analyzeEntityGridSegmented symTbl boundDefs fp
+    [ (idx == 0, s) | (idx, s) <- zip [0 :: Int ..] sentences ]
+
+-- | Segment-aware Entity Grid analysis: builds the section-wide grammatical-role
+-- matrix for telemetry while checking local role incoherence ('E406_EntityGridIncoherence')
+-- strictly within contiguous Grosz & Sidner (1986) discourse segments (so independent
+-- bullet list items do not emit spurious cross-bullet incoherence warnings).
+analyzeEntityGridSegmented
+  :: SymbolTable
+  -> Map Text SymbolId
+  -> FilePath
+  -> [(Bool, SentenceLF)]
+  -> EntityGridResult
+analyzeEntityGridSegmented symTbl boundDefs fp segSentences
   | null sentences = EntityGridResult [] [] Map.empty 1.0 0.0 []
   | otherwise =
+      let (entities, matrix, transProbs, coherenceScore, singleRate) =
+            scoreGrid sentences
+          segments = splitIntoProseSegments segSentences
+          diags = concatMap checkSegment segments
+      in EntityGridResult
+           { egrEntities          = entities
+           , egrMatrix            = matrix
+           , egrTransitionProbs   = transProbs
+           , egrCoherenceScore    = coherenceScore
+           , egrSingleMentionRate = singleRate
+           , egrDiagnostics       = diags
+           }
+  where
+    sentences = map snd segSentences
+
+    splitIntoProseSegments :: [(Bool, SentenceLF)] -> [[SentenceLF]]
+    splitIntoProseSegments [] = []
+    splitIntoProseSegments ((_, firstS) : rest) =
+      let (cont, remSegs) = break fst rest
+      in (firstS : map snd cont) : splitIntoProseSegments remSegs
+
+    checkSegment :: [SentenceLF] -> [Diagnostic]
+    checkSegment seg = case seg of
+      (sFirst : _)
+        | length seg >= 3 ->
+            let (_, _, _, segScore, segSingleRate) = scoreGrid seg
+            in if segScore < 0.15 && segSingleRate > 0.75
+                 then
+                   let sp = sentenceSpan fp sFirst (last seg)
+                   in [ Diagnostic
+                          { diagCode = E406_EntityGridIncoherence
+                          , diagSeverity = SevWarning
+                          , diagSpan = sp
+                          , diagHeadline =
+                              "Low Entity-Grid local role continuity (\\Phi_EG = "
+                              <> formatScore segScore <> ", ephemeral-entity rate = "
+                              <> formatScore segSingleRate <> ")"
+                          , diagExplanation =
+                              "Barzilay & Lapata (2008) Entity-Grid analysis shows sparse S/O/X role "
+                              <> "chains across " <> T.pack (show (length seg))
+                              <> " sentences: most discourse referents appear as isolated (-, S/O, -) "
+                              <> "bursts rather than sustained grammatical centers."
+                          , diagAlgorithm = "Barzilay-Lapata Entity Grid (T-RoleGrid)"
+                          , diagPatches = []
+                          }
+                      ]
+                 else []
+      _ -> []
+
+    scoreGrid :: [SentenceLF] -> ([Text], [[GridCell]], Map (GridCell, GridCell) Double, Double, Double)
+    scoreGrid sents =
       let sentEntMaps :: [Map Text GridCell]
-          sentEntMaps = map extractSentenceRoles sentences
+          sentEntMaps = map extractSentenceRoles sents
 
           allEntitiesRaw = nub $ concatMap Map.keys sentEntMaps
-          -- Order columns by salience (total frequency descending)
           entityFreq e = length [() | m <- sentEntMaps, Map.findWithDefault GridAbsent e m /= GridAbsent]
           entities = sortOn (Down . entityFreq) allEntitiesRaw
 
@@ -73,7 +138,6 @@ analyzeEntityGrid symTbl boundDefs fp sentences
             | rowMap <- sentEntMaps
             ]
 
-          -- Extract length-2 local column transitions (r_t -> r_{t+1})
           columns :: [[GridCell]]
           columns =
             [ [ Map.findWithDefault GridAbsent e rowMap | rowMap <- sentEntMaps ]
@@ -90,8 +154,6 @@ analyzeEntityGrid symTbl boundDefs fp sentences
           transProbs :: Map (GridCell, GridCell) Double
           transProbs = Map.map (\c -> fromIntegral c / fromIntegral totalTrans) transCounts
 
-          -- Salience-weighted local continuity score:
-          -- Rewards S->S, S->O, O->S, O->O, X->S chains relative to active transitions
           activeTransitions = [ tr | tr@(a, b) <- transitions, a /= GridAbsent || b /= GridAbsent ]
           coherentActive =
             [ tr
@@ -102,7 +164,7 @@ analyzeEntityGrid symTbl boundDefs fp sentences
                 ]
             ]
           coherenceScore
-            | length sentences <= 1 = 1.0
+            | length sents <= 1 = 1.0
             | null activeTransitions = 0.0
             | otherwise =
                 fromIntegral (length coherentActive) / fromIntegral (length activeTransitions)
@@ -111,39 +173,8 @@ analyzeEntityGrid symTbl boundDefs fp sentences
           singleRate
             | null entities = 0.0
             | otherwise     = fromIntegral singleMentions / fromIntegral (length entities)
+      in (entities, matrix, transProbs, coherenceScore, singleRate)
 
-          diags =
-            case sentences of
-              (sFirst : _)
-                | length sentences >= 3 && coherenceScore < 0.15 && singleRate > 0.75 ->
-                    let sp = sentenceSpan fp sFirst (last sentences)
-                    in [ Diagnostic
-                           { diagCode = E011_EntityGridIncoherence
-                           , diagSeverity = SevWarning
-                           , diagSpan = sp
-                           , diagHeadline =
-                               "Low Entity-Grid local role continuity (\\Phi_EG = "
-                               <> formatScore coherenceScore <> ", ephemeral-entity rate = "
-                               <> formatScore singleRate <> ")"
-                           , diagExplanation =
-                               "Barzilay & Lapata (2008) Entity-Grid analysis shows sparse S/O/X role "
-                               <> "chains across " <> T.pack (show (length sentences))
-                               <> " sentences: most discourse referents appear as isolated (-, S/O, -) "
-                               <> "bursts rather than sustained grammatical centers."
-                           , diagAlgorithm = "Barzilay-Lapata Entity Grid (T-RoleGrid)"
-                           , diagPatches = []
-                           }
-                       ]
-              _ -> []
-      in EntityGridResult
-           { egrEntities          = entities
-           , egrMatrix            = matrix
-           , egrTransitionProbs   = transProbs
-           , egrCoherenceScore    = coherenceScore
-           , egrSingleMentionRate = singleRate
-           , egrDiagnostics       = diags
-           }
-  where
     extractSentenceRoles :: SentenceLF -> Map Text GridCell
     extractSentenceRoles sLF =
       let ents = concatMap clauseEntities (sentenceClauses sLF)

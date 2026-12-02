@@ -1,8 +1,8 @@
--- | Pragmatic informativeness analyzer grounded in Stalnakerian assertion
--- conditions and Grice's Maxim of Quantity:
---   1. Vacuous Conditionals (E012): Premise \in PrecondViolation  &&
+-- | Pragmatic informativeness analyzer grounded in Stalnaker (1978) assertion
+-- conditions and Grice (1975) Maxim of Quantity:
+--   1. Vacuous Conditionals (E401): Premise \in PrecondViolation  &&
 --      Consequent \in GenericFault_\top  =>  0 bits over lexical presupposition.
---   2. Cognate / Analytic Pleonasms (E013): Agent nominalization stem reduplicates
+--   2. Cognate / Analytic Pleonasms (E402): Agent nominalization stem reduplicates
 --      verb predicate with no synthetic modifier/oblique payload.
 module Strict.Pragmatics.Informativeness
   ( checkSentenceInformativeness
@@ -39,13 +39,17 @@ checkVacuousConditional :: SymbolTable -> ClauseLF -> ClauseLF -> Span -> [Diagn
 checkVacuousConditional symTbl prem consq fullSp
   | isPrecondPremise prem && isUnrefinedGenericFault consq =
       let faultSyms = suggestCompatibleSymbols Fault "error" symTbl
-          concreteFix = case faultSyms of
+          (concreteFix, fixApp) = case faultSyms of
             (e : _) ->
-              "If " <> clfRawText prem <> ", returns `" <> unSymbolId (symId e) <> "`"
+              ( "If " <> clfRawText prem <> ", returns `" <> unSymbolId (symId e) <> "`"
+              , PatchSafe
+              )
             [] ->
-              "If " <> clfRawText prem <> ", returns `<SpecificErrorCode>`"
+              ( "If " <> clfRawText prem <> ", returns `<SpecificErrorCode>`"
+              , PatchPlaceholder
+              )
       in [ Diagnostic
-             { diagCode = E012_VacuousConditional
+             { diagCode = E401_VacuousConditional
              , diagSeverity = SevError
              , diagSpan = fullSp
              , diagHeadline =
@@ -56,17 +60,19 @@ checkVacuousConditional symTbl prem consq fullSp
                  <> "merely restates the default partial-function presupposition "
                  <> "\\neg Precond(x) \\Rightarrow Fault_\\top without specifying an error "
                  <> "constructor in \\Gamma, status code, or fallback state."
-             , diagAlgorithm = "Stalnakerian Informativeness & Fault Subsumption (T-StalnakerInf)"
+             , diagAlgorithm = "Stalnaker (1978) Informativeness & Fault Subsumption (T-StalnakerInf)"
              , diagPatches =
                  [ EditPatch
                      { patchSummary = "Elide zero-information conditional sentence"
                      , patchTargetSpan = fullSp
                      , patchReplacement = ""
+                     , patchApplicability = PatchSafe
                      }
                  , EditPatch
                      { patchSummary = "Refine GenericFault_\\top to grounded fault symbol"
                      , patchTargetSpan = fullSp
                      , patchReplacement = concreteFix
+                     , patchApplicability = fixApp
                      }
                  ]
              }
@@ -112,7 +118,7 @@ checkClausePleonasm c@ClauseLF {..}
   , isCognateAgentVerb (entHeadLemma ag) clfPredLemma
   , lacksSyntheticModifiers c ag =
       [ Diagnostic
-          { diagCode = E013_PleonasticPredication
+          { diagCode = E402_PleonasticPredication
           , diagSeverity = SevWarning
           , diagSpan = clfSpan
           , diagHeadline =
@@ -120,7 +126,7 @@ checkClausePleonasm c@ClauseLF {..}
               <> clfPredSurface <> "...\" restates nominal agentive qualia"
           , diagExplanation =
               "Deverbal agentive noun \"" <> entHeadLemma ag <> "\" analytically entails "
-              <> "telic predicate `" <> clfPredLemma <> "` (Pustejovsky 1995). Without an "
+              <> "telic predicate `" <> clfPredLemma <> "` (Pustejovsky 1995; Grice 1975). Without an "
               <> "instrumental, quantitative, or protocol-specific modifier, the clause is "
               <> "informationally tautologous."
           , diagAlgorithm = "Pustejovsky Telic Qualia Non-Redundancy (T-NonAnalytic)"
@@ -129,6 +135,7 @@ checkClausePleonasm c@ClauseLF {..}
                   { patchSummary = "Elide pleonastic sentence or specify concrete mechanism"
                   , patchTargetSpan = clfSpan
                   , patchReplacement = ""
+                  , patchApplicability = PatchSafe
                   }
               ]
           }

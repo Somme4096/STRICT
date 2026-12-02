@@ -14,6 +14,7 @@ module Strict.Syntax.CCG
   , SemVal (..)
   , Deriv (..)
   , tryCombineBinary
+  , tryCombineBinaryWith
   , chierchiaBareShift
   , imperativeRootShift
   ) where
@@ -21,6 +22,7 @@ module Strict.Syntax.CCG
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import Strict.Config (LexiconPolicy (..), emptyLexiconPolicy)
 import Strict.Env.SymbolTable
 import Strict.Semantics.LogicalForm
 import Strict.Semantics.Sort
@@ -39,7 +41,7 @@ data SlashMeta = SlashMeta
   deriving stock (Eq, Ord, Show)
 
 plainSlash :: OntoSort -> SlashMeta
-plainSlash req = SlashMeta Intersective req
+plainSlash = SlashMeta Intersective
 
 -- | Syntactic categories of the refined directional categorial calculus.
 -- Atomic categories carry their ontological sort \kappa for unification/subsumption;
@@ -178,7 +180,17 @@ tryCombineBinary
   -> Deriv
   -> Deriv
   -> [Deriv]
-tryCombineBinary symTbl enforceEisnerNF left right =
+tryCombineBinary = tryCombineBinaryWith emptyLexiconPolicy
+
+-- | Policy-aware variant of 'tryCombineBinary' honoring configured idioms.
+tryCombineBinaryWith
+  :: LexiconPolicy
+  -> SymbolTable
+  -> Bool
+  -> Deriv
+  -> Deriv
+  -> [Deriv]
+tryCombineBinaryWith lexPol symTbl enforceEisnerNF left right =
   punctRules <> aliasRules <> compoundRules <> appAndCompRules
   where
     mergedSpan = mergeSpan (drvSpan left) (drvSpan right)
@@ -251,7 +263,7 @@ tryCombineBinary symTbl enforceEisnerNF left right =
                ]
       _ -> []
 
-    -- 3. Right-branching N^0 Nominal Compounding & Jackendoff (1984) Close Apposition:
+    -- 3. Right-branching N^0 Nominal Compounding & Jackendoff (1984) N-E Metalinguistic Apposition:
     --    * Standard English compound (`HTTP router`, `` `dsh` runtime ``): right-headed (`n2`).
     --    * Close Apposition (`runtime \`@deepseek-ai/dsh\``, `plugin \`rdsh-settings\``):
     --      when `n1` is an unquoted common noun and `n2` is an autonymous inline `code`
@@ -319,7 +331,7 @@ tryCombineBinary symTbl enforceEisnerNF left right =
       | enforceEisnerNF && drvRule left == RFC = []
       | Slash Fwd meta resCat argCat <- drvCat left
       , catUnifies argCat (drvCat right) =
-          applyFunctor RFA Fwd meta resCat left right mergedSpan mergedSurf baseBag
+          applyFunctor lexPol RFA Fwd meta resCat left right mergedSpan mergedSurf baseBag
       | otherwise = []
 
     -- Backward Application (<): Y  X\Y  =>  X
@@ -328,7 +340,7 @@ tryCombineBinary symTbl enforceEisnerNF left right =
       | enforceEisnerNF && drvRule right == RBC = []
       | Slash Bwd meta resCat argCat <- drvCat right
       , catUnifies argCat (drvCat left) =
-          applyFunctor RBA Bwd meta resCat right left mergedSpan mergedSurf baseBag
+          applyFunctor lexPol RBA Bwd meta resCat right left mergedSpan mergedSurf baseBag
       | otherwise = []
 
     -- Forward Harmonic Composition (>B): (X/Y)  (Y/Z)  =>  X/Z
@@ -427,7 +439,7 @@ imperativeRootShift Deriv {..}
       in low == T.toCaseFold lemma && not ("ing" `T.isSuffixOf` low)
 
 -- | Structural category unification (sort subsumption is checked separately in
--- semantic application so sort clashes produce explicit E003 diagnostics rather
+-- semantic application so sort clashes produce explicit E301 diagnostics rather
 -- than silent parse failure!).
 catUnifies :: Cat -> Cat -> Bool
 catUnifies c1 c2 = case (c1, c2) of
@@ -442,7 +454,8 @@ catUnifies c1 c2 = case (c1, c2) of
 -- | Execute semantic function application alongside selectional restriction &
 -- coeffect obligation tracking.
 applyFunctor
-  :: RuleTag
+  :: LexiconPolicy
+  -> RuleTag
   -> SlashDir
   -> SlashMeta
   -> Cat
@@ -452,7 +465,7 @@ applyFunctor
   -> Text
   -> CoeffectBag
   -> [Deriv]
-applyFunctor ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
+applyFunctor lexPol ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
   case (drvSem fnDrv, drvSem argDrv) of
     -- (a) Determiner + Nominal: (NP/N) + N -> NP
     (SemDet detSurf mPol mDeictic, SemNom NomSem {..}) ->
@@ -483,9 +496,10 @@ applyFunctor ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
     -- (b) Nominal Modifier: (N/N) + N -> N   or   N + (N\N) -> N
     (SemMod ModSem {..}, SemNom nom@NomSem {..}) ->
       let headQ  = resolveNominalQualia nsHeadLemma nsStatus nsSort
-          tclBag = justifyModifierTCL msLemma msSurface (drvSpan fnDrv) msReqAnim nsHeadLemma nsSurface headQ sp
+          extraIdioms = lpAllowIdioms lexPol
+          tclBag = justifyModifierTCLWith extraIdioms msLemma msSurface (drvSpan fnDrv) msReqAnim nsHeadLemma nsSurface headQ sp
           selBag =
-            if isCoComposedIdiom msLemma nsHeadLemma
+            if isCoComposedIdiomWith extraIdioms msLemma nsHeadLemma
               then emptyBag
               else checkModSort fnDrv argDrv msSurface nsSurface nsSort msReqSort sp
           oblBag = mkModObligation msMode msSurface (drvSpan fnDrv) nsSurface sp msWitness
@@ -688,7 +702,7 @@ applyFunctor ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
                      (entSpan subj)
                      (entHeadLemma <$> vpTheme)
           termBag = if isExpletiveThere then emptyBag else checkArgGrounding vpPredLemma subj
-          -- Suppress duplicate E003 sort warning when TCL animacy clash already explains it!
+          -- Suppress duplicate E301 sort warning when TCL animacy clash already explains it!
           selBag  = if isExpletiveThere || not (null (bagDiagnostics tclBag))
                       then emptyBag
                       else checkVerbArgSort vpPredSurface subj (entSort subj) vpSubjReqSort sp
@@ -956,7 +970,7 @@ checkModSort modDrv _headDrv modSurf headSurf headSort reqSort fullSp =
     Coerced _ _ -> emptyBag
     SortClash actual expected ->
       emitDiag Diagnostic
-        { diagCode = E003_SelectionalClash
+        { diagCode = E301_SelectionalClash
         , diagSeverity = SevError
         , diagSpan = fullSp
         , diagHeadline =
@@ -973,6 +987,7 @@ checkModSort modDrv _headDrv modSurf headSurf headSort reqSort fullSp =
                 { patchSummary = "Remove sort-incompatible modifier \"" <> modSurf <> "\""
                 , patchTargetSpan = drvSpan modDrv
                 , patchReplacement = ""
+                , patchApplicability = PatchSafe
                 }
             ]
         }
@@ -992,7 +1007,7 @@ checkVerbArgSort verbSurf EntityRef {..} argSort reqSort _sp
         Coerced _ _ -> emptyBag
         SortClash actual expected ->
           emitDiag Diagnostic
-            { diagCode = E003_SelectionalClash
+            { diagCode = E301_SelectionalClash
             , diagSeverity = SevWarning
             , diagSpan = entSpan
             , diagHeadline =

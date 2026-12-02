@@ -1,15 +1,17 @@
--- | Agenda-driven beam Shift-Reduce categorial parser (Clark & Curran /
--- Zhang & Clark transition architecture) with shift-reduce & reduce-reduce
+-- | Agenda-driven beam Shift-Reduce categorial parser (Clark & Curran 2007;
+-- Zhang & Clark 2011 transition architecture) with shift-reduce & reduce-reduce
 -- conflict telemetry for head-to-head comparison against Eisner NF CKY.
 module Strict.Syntax.ShiftReduce
   ( SRStats (..)
   , SROutcome (..)
   , parseSentenceShiftReduce
+  , parseSentenceShiftReduceWith
   ) where
 
 import Data.List (nubBy, sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Ord (Down (..))
+import Strict.Config (LexiconPolicy, emptyLexiconPolicy)
 import Strict.Env.SymbolTable
 import Strict.Lexicon.Supertagger
 import Strict.Semantics.LogicalForm
@@ -50,14 +52,23 @@ parseSentenceShiftReduce
   -> Int
   -> [Token]
   -> SROutcome
-parseSentenceShiftReduce _ beamW [] = SROutcome
+parseSentenceShiftReduce = parseSentenceShiftReduceWith emptyLexiconPolicy
+
+-- | Policy-aware variant of 'parseSentenceShiftReduce'.
+parseSentenceShiftReduceWith
+  :: LexiconPolicy
+  -> SymbolTable
+  -> Int
+  -> [Token]
+  -> SROutcome
+parseSentenceShiftReduceWith _ _ beamW [] = SROutcome
   { sroPrimaryLF      = Nothing
   , sroAllDistinctLFs = []
   , sroDiagnostics    = []
   , sroStats          = SRStats beamW 0 0 0 0 0
   }
-parseSentenceShiftReduce symTbl beamW toks =
-  let supertags = supertagSentence symTbl toks
+parseSentenceShiftReduceWith lexPol symTbl beamW toks =
+  let supertags = supertagSentenceWith lexPol symTbl toks
       initCfg   = SRConfig [] supertags 0
       maxSteps  = 4 * length supertags + 4
       (accepted, stExplored, srConf, rrConf) =
@@ -147,7 +158,7 @@ parseSentenceShiftReduce symTbl beamW toks =
                         srcScore
                         + scoreReduce restStack lookaheadHasN lookaheadHasPostMod s0 (drvRule lifted) (drvCat lifted)
                     }
-                | combined <- tryCombineBinary symTbl True s1 s0
+                | combined <- tryCombineBinaryWith lexPol symTbl True s1 s0
                 , lifted   <- combined : chierchiaBareShift combined
                 ]
               _ -> []

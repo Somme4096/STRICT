@@ -170,7 +170,7 @@ suggestCodeNearMatches targetSort queryRaw SymbolTable {..} =
     charBigrams :: Text -> [Text]
     charBigrams t
       | T.length t < 2 = [t | not (T.null t)]
-      | otherwise      = T.chunksOf 1 "" <> zipWith (\a b -> T.pack [a, b]) (T.unpack t) (drop 1 (T.unpack t))
+      | otherwise      = zipWith (\a b -> T.pack [a, b]) (T.unpack t) (drop 1 (T.unpack t))
 
     bigramDice :: [Text] -> [Text] -> Double
     bigramDice as bs

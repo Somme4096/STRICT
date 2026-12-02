@@ -263,7 +263,7 @@ dischargeClauseEffects CoeffectBag {..} =
         | hasAnyEvalWitness -> []
         | otherwise ->
             [ Diagnostic
-                { diagCode = E004_UnwitnessedEvaluative
+                { diagCode = E303_UnwitnessedEvaluative
                 , diagSeverity = SevError
                 , diagSpan = oblModSpan
                 , diagHeadline =
@@ -280,11 +280,13 @@ dischargeClauseEffects CoeffectBag {..} =
                         { patchSummary = "Elide evaluative modifier \"" <> oblModifier <> "\""
                         , patchTargetSpan = oblModSpan
                         , patchReplacement = ""
+                        , patchApplicability = PatchSafe
                         }
                     , EditPatch
                         { patchSummary = "Supply a concrete mechanism or bound witness"
                         , patchTargetSpan = oblFullSpan
                         , patchReplacement = oblHeadText <> " (within <bound> via `<symbol>`)"
+                        , patchApplicability = PatchPlaceholder
                         }
                     ]
                 }
@@ -293,7 +295,7 @@ dischargeClauseEffects CoeffectBag {..} =
         | hasQuantWitness -> []
         | otherwise ->
             [ Diagnostic
-                { diagCode = E005_UnmeasuredGradable
+                { diagCode = E304_UnmeasuredGradable
                 , diagSeverity = SevWarning
                 , diagSpan = oblModSpan
                 , diagHeadline =
@@ -311,11 +313,13 @@ dischargeClauseEffects CoeffectBag {..} =
                         , patchTargetSpan = oblFullSpan
                         , patchReplacement =
                             T.strip oblHeadText <> " (<metric bound>)"
+                        , patchApplicability = PatchPlaceholder
                         }
                     , EditPatch
                         { patchSummary = "Delete unmeasured modifier \"" <> oblModifier <> "\""
                         , patchTargetSpan = oblModSpan
                         , patchReplacement = ""
+                        , patchApplicability = PatchSafe
                         }
                     ]
                 }

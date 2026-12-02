@@ -19,7 +19,9 @@ module Strict.Structure.SectionTree
   , parseMarkdownSections
   , buildSectionTree
   , analyzeStructureJaccardGini
+  , analyzeStructureJaccardGiniWith
   , analyzeStructureJSD
+  , analyzeStructureJSDWith
   ) where
 
 import Data.Char (isAlphaNum)
@@ -30,6 +32,7 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import Strict.Config (ThresholdConfig (..), defaultThresholdConfig)
 import Strict.Markdown.CommonMark
   ( ParsedMarkdown (..)
   , ParsedSection (..)
@@ -60,7 +63,7 @@ data SectionRole
   | RoleParatext
     -- ^ Genette (1997) administrative/paratextual periphery (`License`, `Credits`,
     -- `Contributing`, `Changelog`, `Security`, `Support`, `See Also`). Exempt from
-    -- coproduct orthogonality (E015) and propositional balance (E016).
+    -- coproduct orthogonality (E501) and propositional balance (E502).
   | RoleCatalog
     -- ^ Enumerative reference directory (`Plugins`, `Documentation`, `Commands`,
     -- `API`, `Modules`, `Packages`, `Limitations`). Scales O(N) with artifacts;
@@ -301,18 +304,31 @@ extractGlobalTopics root =
 analyzeStructureJaccardGini
   :: SectionNode (Maybe ([SentenceLF], Int))
   -> StructureResult
-analyzeStructureJaccardGini = analyzeStructureWith AlgoJaccardGini
+analyzeStructureJaccardGini = analyzeStructureJaccardGiniWith defaultThresholdConfig
+
+analyzeStructureJaccardGiniWith
+  :: ThresholdConfig
+  -> SectionNode (Maybe ([SentenceLF], Int))
+  -> StructureResult
+analyzeStructureJaccardGiniWith tc = analyzeStructureWith tc AlgoJaccardGini
 
 analyzeStructureJSD
   :: SectionNode (Maybe ([SentenceLF], Int))
   -> StructureResult
-analyzeStructureJSD = analyzeStructureWith AlgoSortalJSD
+analyzeStructureJSD = analyzeStructureJSDWith defaultThresholdConfig
 
-analyzeStructureWith
-  :: StructureAlgo
+analyzeStructureJSDWith
+  :: ThresholdConfig
   -> SectionNode (Maybe ([SentenceLF], Int))
   -> StructureResult
-analyzeStructureWith algo root =
+analyzeStructureJSDWith tc = analyzeStructureWith tc AlgoSortalJSD
+
+analyzeStructureWith
+  :: ThresholdConfig
+  -> StructureAlgo
+  -> SectionNode (Maybe ([SentenceLF], Int))
+  -> StructureResult
+analyzeStructureWith thresh algo root =
   let globalTopics = extractGlobalTopics root
       (diags, giniVals, entVals, pairs) = walkNode globalTopics root
       rolesList = collectRoles root
@@ -340,9 +356,9 @@ analyzeStructureWith algo root =
       -> SectionNode (Maybe ([SentenceLF], Int))
       -> ([Diagnostic], [Double], [Double], [SiblingPairMetric])
     walkNode gTopics node =
-      let dilutionDiag = checkDilution node
+      let dilutionDiag = checkDilution thresh node
           (sibDiags, gList, hList, pairList) =
-            checkSiblingPartition gTopics algo (snChildren node)
+            checkSiblingPartition thresh gTopics algo (snChildren node)
           childRes = map (walkNode gTopics) (snChildren node)
       in ( dilutionDiag <> sibDiags <> concat [d | (d, _, _, _) <- childRes]
          , gList <> concat [g | (_, g, _, _) <- childRes]
@@ -377,19 +393,19 @@ classifySiblingRelation r1 r2 = case (r1, r2) of
   (RoleConceptual, RoleConceptual) -> RelCoproductPeers
   _ -> RelHeterogeneousMoves
 
-checkDilution :: SectionNode (Maybe ([SentenceLF], Int)) -> [Diagnostic]
-checkDilution node
+checkDilution :: ThresholdConfig -> SectionNode (Maybe ([SentenceLF], Int)) -> [Diagnostic]
+checkDilution ThresholdConfig {..} node
   | snRole node `elem` [RoleParatext, RoleCatalog, RoleDocRoot] = []
   | otherwise =
       case snPayload node of
         Just (sents, tokCount)
-          | tokCount >= 40 ->
+          | tokCount >= tcDilutionMinTokens ->
               let groundedProps = sum (map countGroundedAssertions sents)
                   ratio = fromIntegral groundedProps / fromIntegral (max 1 tokCount) :: Double
-              in if groundedProps == 0 || ratio < 0.025
+              in if groundedProps == 0 || ratio < tcDilutionMinRatio
                    then
                      [ Diagnostic
-                         { diagCode = E017_PropositionalDilution
+                         { diagCode = E503_PropositionalDilution
                          , diagSeverity = SevWarning
                          , diagSpan = snTitleSpan node
                          , diagHeadline =
@@ -399,7 +415,7 @@ checkDilution node
                          , diagExplanation =
                              "Gricean Quantity check (T-GriceQuantity) measures grounded neo-Davidsonian "
                              <> "eventualities per surface token; ratio " <> fmtDbl ratio
-                             <> " falls below 0.025."
+                             <> " falls below " <> fmtDbl tcDilutionMinRatio <> "."
                          , diagAlgorithm = "Propositional-to-Token Density (T-GriceQuantity)"
                          , diagPatches = []
                          }
@@ -408,13 +424,14 @@ checkDilution node
         _ -> []
 
 checkSiblingPartition
-  :: Set Text
+  :: ThresholdConfig
+  -> Set Text
   -> StructureAlgo
   -> [SectionNode (Maybe ([SentenceLF], Int))]
   -> ([Diagnostic], [Double], [Double], [SiblingPairMetric])
-checkSiblingPartition gTopics algo siblings =
+checkSiblingPartition ThresholdConfig {..} gTopics algo siblings =
   let realSibs = [ s | s <- siblings, snLevel s > 0 ]
-      -- Propositional balance (E016) ONLY applies across homogeneous RoleConceptual peers
+      -- Propositional balance (E502) ONLY applies across homogeneous RoleConceptual peers
       -- (never penalizing a 1-line `License` or a 50-item `Plugins` catalog!)
       conceptualSibs = [ s | s <- realSibs, snRole s == RoleConceptual ]
       propCounts     = map subtreePropositions conceptualSibs
@@ -437,9 +454,9 @@ checkSiblingPartition gTopics algo siblings =
       imbalanceDiags =
         if length conceptualSibs >= 2 && sum propCounts >= 6
           then case algo of
-                 AlgoJaccardGini | gini >= 0.50 ->
+                 AlgoJaccardGini | gini >= tcGiniImbalance ->
                    [ mkImbalanceDiag algo conceptualSibs propCounts gini normH ]
-                 AlgoSortalJSD | normH <= 0.58 ->
+                 AlgoSortalJSD | normH <= tcShannonImbalance ->
                    [ mkImbalanceDiag algo conceptualSibs propCounts gini normH ]
                  _ -> []
           else []
@@ -464,9 +481,9 @@ checkSiblingPartition gTopics algo siblings =
 
     checkPeerThreshold :: StructureAlgo -> Int -> Double -> Double -> Double -> Bool
     checkPeerThreshold AlgoJaccardGini shared jacc simpson _jsd =
-      (shared >= 2 && jacc >= 0.42) || (shared >= 4 && simpson >= 0.70)
+      (shared >= 2 && jacc >= tcJaccardOverlap) || (shared >= 4 && simpson >= 0.70)
     checkPeerThreshold AlgoSortalJSD shared _jacc simpson jsd =
-      (shared >= 2 && jsd <= 0.25) || (shared >= 4 && simpson >= 0.70 && jsd <= 0.35)
+      (shared >= 2 && jsd <= tcJsdOverlap) || (shared >= 4 && simpson >= 0.70 && jsd <= tcJsdOverlap + 0.10)
 
 subtreePropositions :: SectionNode (Maybe ([SentenceLF], Int)) -> Int
 subtreePropositions node =
@@ -647,7 +664,7 @@ mkOverlapDiag algo _s1 s2 SiblingPairMetric {..} =
             <> " (Jaccard = " <> fmtDbl spmJaccard <> ")." <> sharedDesc
           )
   in Diagnostic
-       { diagCode = E015_SiblingOverlap
+       { diagCode = E501_SiblingOverlap
        , diagSeverity = SevWarning
        , diagSpan = snTitleSpan s2
        , diagHeadline =
@@ -665,6 +682,7 @@ mkOverlapDiag algo _s1 s2 SiblingPairMetric {..} =
                    <> "\" into \"" <> spmLeftTitle <> "\" or specialize headings by lifecycle/target"
                , patchTargetSpan = snTitleSpan s2
                , patchReplacement = ""
+               , patchApplicability = PatchPlaceholder
                }
            ]
        }
@@ -685,7 +703,7 @@ mkImbalanceDiag algo sibs counts gini normH =
         AlgoJaccardGini -> "Conceptual-Peer Gini Skew (T-BalancedSum)"
         AlgoSortalJSD   -> "Conceptual-Peer Shannon Evenness (T-BalancedSum)"
   in Diagnostic
-       { diagCode = E016_SiblingImbalance
+       { diagCode = E502_SiblingImbalance
        , diagSeverity = SevWarning
        , diagSpan = case sibs of (s : _) -> snTitleSpan s; [] -> dummySpan "<doc>"
        , diagHeadline =

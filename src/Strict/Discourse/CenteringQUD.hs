@@ -1,5 +1,5 @@
 -- | Dynamic Discourse Representation Theory (DRT) state threading equipped with
--- Grosz-Joshi-instein (1995) Centering Theory transitions, Roberts (1996)
+-- Grosz, Joshi & Weinstein (1995) Centering Theory transitions, Roberts (1996/2012)
 -- Question Under Discussion (QUD) negation licensing, and closed-world
 -- terminological & anaphoric resolution.
 module Strict.Discourse.CenteringQUD
@@ -7,6 +7,7 @@ module Strict.Discourse.CenteringQUD
   , SentenceTrace (..)
   , DiscourseResult (..)
   , analyzeSectionDiscourse
+  , analyzeSectionDiscourseWith
   ) where
 
 import Data.Char (toLower, toUpper)
@@ -18,6 +19,7 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import Strict.Config (SectionPolicy (..), emptySectionPolicy)
 import Strict.Env.SymbolTable
 import Strict.Semantics.LogicalForm
 import Strict.Semantics.Sort
@@ -72,14 +74,15 @@ data DiscourseResult = DiscourseResult
 
 -- | Check whether a Markdown section heading pragmatically introduces a
 -- negative QUD (licensing unconstrained negative polarity assertions).
-headingLicensesNegation :: Text -> Bool
-headingLicensesNegation heading =
+headingLicensesNegationWith :: SectionPolicy -> Text -> Bool
+headingLicensesNegationWith SectionPolicy {..} heading =
   let low = T.toCaseFold heading
-  in any (`T.isInfixOf` low)
-       [ "limitation", "non-goal", "nongoal", "constraint", "caveat"
-       , "invariant", "unsupported", "exclusion", "out of scope", "anti-goal"
-       , "restriction", "prohibition"
-       ]
+      baseStems =
+        [ "limitation", "non-goal", "nongoal", "constraint", "caveat"
+        , "invariant", "unsupported", "exclusion", "out of scope", "anti-goal"
+        , "restriction", "prohibition"
+        ]
+  in any (`T.isInfixOf` low) (baseStems <> Set.toList spNegativeQudHeadings)
 
 -- | Seed initial QUD domains from lexical content of the section heading.
 seedQUDFromHeading :: Text -> Set Text
@@ -97,7 +100,15 @@ analyzeSectionDiscourse
   -> Text          -- ^ Section heading title
   -> [(Bool, SentenceLF)] -- ^ (StartsNewDiscourseSegment?, SentenceLF) per Grosz & Sidner (1986)
   -> DiscourseResult
-analyzeSectionDiscourse symTbl heading segSentences =
+analyzeSectionDiscourse = analyzeSectionDiscourseWith emptySectionPolicy
+
+analyzeSectionDiscourseWith
+  :: SectionPolicy
+  -> SymbolTable
+  -> Text
+  -> [(Bool, SentenceLF)]
+  -> DiscourseResult
+analyzeSectionDiscourseWith secPol symTbl heading segSentences =
   let initState = DiscourseState
         { dsBoundMetaphors = Map.empty
         , dsLexicalization = Map.empty
@@ -105,7 +116,7 @@ analyzeSectionDiscourse symTbl heading segSentences =
         , dsPrevCb         = Nothing
         , dsPrevClause     = Nothing
         , dsQUD            = seedQUDFromHeading heading
-        , dsHeadingNegLic  = headingLicensesNegation heading
+        , dsHeadingNegLic  = headingLicensesNegationWith secPol heading
         }
       (finalSt, diagsRev, tracesRev) =
         foldl stepSentence (initState, [], []) (zip [1 ..] segSentences)
@@ -227,6 +238,7 @@ analyzeSectionDiscourse symTbl heading segSentences =
                             <> "\" with plain-English technical noun \"" <> hyp <> "\""
                         , patchTargetSpan = entSpan
                         , patchReplacement = adjustIndefiniteArticle detPrefix hyp
+                        , patchApplicability = PatchSafe
                         }
                     | hyp <- take 2 engHypernyms
                     ]
@@ -237,6 +249,7 @@ analyzeSectionDiscourse symTbl heading segSentences =
                             "Or reference grounded symbol `" <> unSymbolId (symId e) <> "`"
                         , patchTargetSpan = entSpan
                         , patchReplacement = "`" <> unSymbolId (symId e) <> "`"
+                        , patchApplicability = PatchSafe
                         }
                     | e <- take 1 codeCands
                     ]
@@ -249,7 +262,7 @@ analyzeSectionDiscourse symTbl heading segSentences =
                                <> T.intercalate ", " ["`" <> unSymbolId (symId e) <> "`" | e <- codeCands]
                                <> ".")
                   diag = Diagnostic
-                    { diagCode = E001_UnboundMetaphor
+                    { diagCode = E201_UnboundMetaphor
                     , diagSeverity = SevError
                     , diagSpan = entSpan
                     , diagHeadline =
@@ -268,7 +281,7 @@ analyzeSectionDiscourse symTbl heading segSentences =
         -- (A2) Opaque Quinean Autonymous Code Mention (\ulcorner s \urcorner):
         --      Syntactic quotation abuse (mixed-quotation functors, vacuous common-noun
         --      backticking, Poplack free-morpheme cliticization, Myers-Scotton MLF
-        --      saturation) is checked compositionally in `Strict.Syntax.Quotation` (E019).
+        --      saturation) is checked compositionally in `Strict.Syntax.Quotation` (E101/E103).
         --      Well-formed object-language mentions enter DRS/Centering as rigid designators.
         AutonymousCode _ ->
           (st, dAcc)
@@ -285,7 +298,7 @@ analyzeSectionDiscourse symTbl heading segSentences =
                   | prevNoun == T.toCaseFold entHeadLemma -> (st, dAcc)
                   | otherwise ->
                       let diag = Diagnostic
-                            { diagCode = E002_AliasCollision
+                            { diagCode = E202_AliasCollision
                             , diagSeverity = SevWarning
                             , diagSpan = entSpan
                             , diagHeadline =
@@ -301,6 +314,7 @@ analyzeSectionDiscourse symTbl heading segSentences =
                                     { patchSummary = "Normalize reference to `" <> unSymbolId sid <> "`"
                                     , patchTargetSpan = entSpan
                                     , patchReplacement = "`" <> unSymbolId sid <> "`"
+                                    , patchApplicability = PatchSafe
                                     }
                                 ]
                             }
@@ -319,7 +333,7 @@ analyzeSectionDiscourse symTbl heading segSentences =
           in case dsPrevCf st of
                [] ->
                  let diag = Diagnostic
-                       { diagCode = E007_DanglingAnaphor
+                       { diagCode = E203_DanglingAnaphor
                        , diagSeverity = SevError
                        , diagSpan = entSpan
                        , diagHeadline =
@@ -334,6 +348,7 @@ analyzeSectionDiscourse symTbl heading segSentences =
                                { patchSummary = "Replace bare \"" <> entSurface <> "\" with explicit domain noun"
                                , patchTargetSpan = entSpan
                                , patchReplacement = "the <specific noun>"
+                               , patchApplicability = PatchPlaceholder
                                }
                            ]
                        }
@@ -341,7 +356,7 @@ analyzeSectionDiscourse symTbl heading segSentences =
                _ | length nonPartAntecedents >= 2 ->
                  let antList = T.intercalate ", " ["\"" <> aSurf <> "\"" | EntityRef { entSurface = aSurf } <- nonPartAntecedents]
                      diag = Diagnostic
-                       { diagCode = E006_BroadDemonstrative
+                       { diagCode = E204_BroadDemonstrative
                        , diagSeverity = SevError
                        , diagSpan = entSpan
                        , diagHeadline =
@@ -360,6 +375,7 @@ analyzeSectionDiscourse symTbl heading segSentences =
                                    <> aLemma <> "\""
                                , patchTargetSpan = entSpan
                                , patchReplacement = "this " <> aLemma
+                               , patchApplicability = PatchSafe
                                }
                            | EntityRef { entHeadLemma = aLemma } <- take 2 nonPartAntecedents
                            ]
@@ -372,7 +388,7 @@ analyzeSectionDiscourse symTbl heading segSentences =
           | null (dsPrevCf st)
           , clfRhetorical clause == RNullParataxis ->
               let diag = Diagnostic
-                    { diagCode = E007_DanglingAnaphor
+                    { diagCode = E203_DanglingAnaphor
                     , diagSeverity = SevWarning
                     , diagSpan = entSpan
                     , diagHeadline =
@@ -433,8 +449,8 @@ analyzeSectionDiscourse symTbl heading segSentences =
         , not (isParticipant e)
         ]
 
-    -- | Check Paratactic Antithesis (E009), Unlicensed QUD Negation (E008),
-    -- and Unmarked Centering Rough/Null Shifts (E010).
+    -- | Check Paratactic Antithesis (E403), Unlicensed QUD Negation (E404),
+    -- and Unmarked Centering Rough/Null Shifts (E405).
     checkRelationalCoherence
       :: DiscourseState
       -> SentenceLF
@@ -468,7 +484,7 @@ analyzeSectionDiscourse symTbl heading segSentences =
                     T.strip (clfRawText prevC) <> ", whereas "
                     <> lowercaseFirst (T.strip (clfRawText curC))
               in [ Diagnostic
-                     { diagCode = E009_ParatacticAntithesis
+                     { diagCode = E403_ParatacticAntithesis
                      , diagSeverity = SevError
                      , diagSpan = clfSpan curC
                      , diagHeadline =
@@ -486,11 +502,13 @@ analyzeSectionDiscourse symTbl heading segSentences =
                              { patchSummary = "Fuse paratactic pair via hypotactic `whereas`"
                              , patchTargetSpan = mergedSpan
                              , patchReplacement = hypotacticFix
+                             , patchApplicability = PatchSafe
                              }
                          , EditPatch
                              { patchSummary = "Elide redundant negative twin clause"
                              , patchTargetSpan = clfSpan curC
                              , patchReplacement = ""
+                             , patchApplicability = PatchSafe
                              }
                          ]
                      }
@@ -535,14 +553,14 @@ analyzeSectionDiscourse symTbl heading segSentences =
                    then []
                    else
                      [ Diagnostic
-                         { diagCode = E008_UnlicensedNegation
+                         { diagCode = E404_UnlicensedNegation
                          , diagSeverity = SevWarning
                          , diagSpan = clfSpan curC
                          , diagHeadline =
                              "Pragmatically unlicensed negation (\"" <> clfPredSurface curC
                              <> "\") outside active QUD"
                          , diagExplanation =
-                             "Under Horn's asymmetricalist pragmatics and Roberts (1996) QUD model, "
+                             "Under Horn's (1989) asymmetricalist pragmatics and Roberts (1996/2012) QUD model, "
                              <> "negative assertion \\neg " <> predDom <> "(...) presupposes that "
                              <> "issue ?" <> predDom <> " (or theme \"" <> themeDom <> "\") is active "
                              <> "in \\Delta_qud, or appears under a contrastive connective / "
@@ -553,6 +571,7 @@ analyzeSectionDiscourse symTbl heading segSentences =
                                  { patchSummary = "Remove unmotivated negative assertion or move to `## Limitations`"
                                  , patchTargetSpan = clfSpan curC
                                  , patchReplacement = ""
+                                 , patchApplicability = PatchPlaceholder
                                  }
                              ]
                          }
@@ -575,15 +594,15 @@ analyzeSectionDiscourse symTbl heading segSentences =
       , not (null (clauseEntities curC))
       , not (hasExplicitMarker sentLF curC) =
           [ Diagnostic
-              { diagCode = E010_RoughShift
+              { diagCode = E405_RoughShift
               , diagSeverity = SevWarning
               , diagSpan = clfSpan curC
               , diagHeadline =
                   "Disjoint clause transition (C_b = \\bot, zero entity overlap with preceding sentence)"
               , diagExplanation =
-                  "Grosz-Joshi-instein Centering yields C_f(U_{i-1}) \\cap Entities(U_i) = \\emptyset "
+                  "Grosz, Joshi & Weinstein (1995) Centering yields C_f(U_{i-1}) \\cap Entities(U_i) = \\emptyset "
                   <> "with no overt rhetorical connective, forcing an unmarked discourse topic jump."
-              , diagAlgorithm = "Grosz-Joshi-instein Centering Theory (T-Centering)"
+              , diagAlgorithm = "Grosz-Joshi-Weinstein Centering Theory (T-Centering)"
               , diagPatches = []
               }
           ]

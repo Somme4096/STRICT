@@ -3,15 +3,28 @@ name:               strict
 version:            0.1.0.0
 synopsis:           Syntactic Type-checker for Relational Inference, Collocation, and Terminology
 description:
-  STRICT is a static type-and-effect analyzer and discourse linter for technical
-  English prose. It models technical prose via a sort-refined Combinatory Categorial
-  Grammar (CCG) equipped with graded witness obligations, Pustejovsky-style
-  selectional subtyping and coercion, Discourse Representation Structures (DRS)
-  with Grosz-Joshi-instein Centering Theory and Roberts' Question Under Discussion
-  (QUD) negation licensing, Barzilay-Lapata Entity Grids, Stalnakerian/Gricean
-  conditional non-vacuity checks, and section-tree partition metrics.
+  STRICT is a deterministic, zero-neural static type-and-coeffect analyzer and
+  discourse linter for technical English prose. It models technical prose via
+  a sort-refined Combinatory Categorial Grammar (CCG) equipped with graded
+  witness obligations, Pustejovsky-style selectional subtyping and qualia
+  coercion, Asher's Type Composition Logic (TCL) animacy checking, Discourse
+  Representation Structures (DRS) with Grosz-Joshi-Weinstein Centering Theory
+  and Roberts' Question Under Discussion (QUD) negation licensing,
+  Barzilay-Lapata Entity Grids, Stalnakerian/Gricean conditional non-vacuity
+  checks, and genre-typed section-tree partition metrics.
 license:            MIT
+author:             Somme4096
+maintainer:         somme4096@gmail.com
+homepage:           https://github.com/Somme4096/STRICT
+bug-reports:        https://github.com/Somme4096/STRICT/issues
+category:           Language, Documentation
 build-type:         Simple
+extra-doc-files:
+  README.md
+
+source-repository head
+  type:     git
+  location: https://github.com/Somme4096/STRICT.git
 
 common warnings
   ghc-options:
@@ -32,6 +45,7 @@ library
   hs-source-dirs:   src
   exposed-modules:
     Strict.Types.Span
+    Strict.Config
     Strict.Semantics.Sort
     Strict.Semantics.TCL
     Strict.Semantics.LogicalForm
@@ -47,29 +61,33 @@ library
     Strict.Discourse.EntityGrid
     Strict.Pragmatics.Informativeness
     Strict.Structure.SectionTree
-    Strict.Diagnostics.Render
     Strict.Pipeline
+    Strict.Diagnostics.Render
+    Strict.Diagnostics.Explain
+    Strict.Diagnostics.Fix
   build-depends:
     base                  >= 4.18 && < 5,
-    array                 >= 0.5,
-    bytestring            >= 0.11,
-    commonmark            >= 0.2,
-    commonmark-extensions >= 0.2,
-    containers            >= 0.6,
-    deepseq               >= 1.4,
-    directory             >= 1.3,
-    filepath              >= 1.4,
-    mtl                   >= 2.2,
-    parsec                >= 3.1,
-    text                  >= 2.0,
-    time                  >= 1.11,
-    transformers          >= 0.5
+    array                 >= 0.5  && < 0.6,
+    bytestring            >= 0.11 && < 0.13,
+    commonmark            >= 0.2  && < 0.3,
+    commonmark-extensions >= 0.2  && < 0.3,
+    containers            >= 0.6  && < 0.8,
+    deepseq               >= 1.4  && < 1.6,
+    directory             >= 1.3  && < 1.4,
+    filepath              >= 1.4  && < 1.6,
+    mtl                   >= 2.2  && < 2.4,
+    parsec                >= 3.1  && < 3.2,
+    text                  >= 2.0  && < 2.2,
+    time                  >= 1.11 && < 1.15,
+    transformers          >= 0.5  && < 0.7
 
 executable strict
   import:           warnings
   main-is:          Main.hs
+  other-modules:    Paths_strict
+  autogen-modules:  Paths_strict
   hs-source-dirs:   app
-  ghc-options:      -O2 -threaded -rtsopts
+  ghc-options:      -threaded -rtsopts
   build-depends:
     base >= 4.18 && < 5,
     bytestring,
@@ -89,5 +107,7 @@ test-suite strict-test
     base >= 4.18 && < 5,
     bytestring,
     containers,
+    directory,
+    filepath,
     strict,
     text

@@ -8,10 +8,14 @@ module Strict.Semantics.TCL
   , Qualia (..)
   , resolveNominalQualia
   , isCoComposedIdiom
+  , isCoComposedIdiomWith
   , justifyModifierTCL
+  , justifyModifierTCLWith
   , justifySubjectTCL
   ) where
 
+import Data.Set (Set)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import Strict.Semantics.Sort
@@ -112,33 +116,39 @@ lookupLexicalQualia low fallbackSort = case low of
         then Just $ Qualia Container AnimInanimatePassive (Just "contain") (Just "store")
         else Nothing
 
--- | Pustejovsky (1995, Ch. 7) / Asher (2011, Ch. 6) Lexicalized Co-Composition:
+-- | Pustejovsky (1995, Ch. 7) / Asher (2011, Ch. 6-7) Lexicalized Co-Composition:
 -- Certain modifier-head pairs select an established computational sense via
 -- bidirectional functor-argument co-composition rather than literal animacy!
 isCoComposedIdiom :: Text -> Text -> Bool
-isCoComposedIdiom modLow headLow =
-  (modLow, headLow) `elem`
-    [ ("lazy", "evaluation")
-    , ("lazy", "initialization")
-    , ("lazy", "loading")
-    , ("lazy", "list")
-    , ("lazy", "sequence")
-    , ("eager", "evaluation")
-    , ("dead", "letter")
-    , ("dead", "code")
-    , ("dead", "tuple")
-    , ("orphan", "process")
-    , ("orphan", "instance")
-    , ("zombie", "process")
-    , ("dumb", "pointer")
-    , ("smart", "pointer")
-    , ("smart", "contract")
-    , ("rich", "text")
-    , ("friendly", "url")
-    , ("native", "client")
-    , ("native", "app")
-    , ("headless", "browser")
-    ]
+isCoComposedIdiom = isCoComposedIdiomWith Set.empty
+
+-- | Variant of 'isCoComposedIdiom' admitting project-configured idiom pairs
+-- from `strict.toml` `[lexicon] allow_idioms`.
+isCoComposedIdiomWith :: Set (Text, Text) -> Text -> Text -> Bool
+isCoComposedIdiomWith extraIdioms modLow headLow =
+  (modLow, headLow) `Set.member` extraIdioms
+  || (modLow, headLow) `elem`
+       [ ("lazy", "evaluation")
+       , ("lazy", "initialization")
+       , ("lazy", "loading")
+       , ("lazy", "list")
+       , ("lazy", "sequence")
+       , ("eager", "evaluation")
+       , ("dead", "letter")
+       , ("dead", "code")
+       , ("dead", "tuple")
+       , ("orphan", "process")
+       , ("orphan", "instance")
+       , ("zombie", "process")
+       , ("dumb", "pointer")
+       , ("smart", "pointer")
+       , ("smart", "contract")
+       , ("rich", "text")
+       , ("friendly", "url")
+       , ("native", "client")
+       , ("native", "app")
+       , ("headless", "browser")
+       ]
 
 -- | Concurrency lock-holding co-composition (`thread` / `worker` + `hold` + `lock` / `mutex`).
 isLockHoldCoComposition :: Text -> Text -> Maybe Text -> Bool
@@ -161,10 +171,23 @@ justifyModifierTCL
   -> Qualia        -- ^ Head qualia \mathcal{Q}(head)
   -> Span          -- ^ Full modified constituent span
   -> CoeffectBag
-justifyModifierTCL modLemma modSurf modSp reqAnim headLemma headSurf headQ _fullSp
+justifyModifierTCL = justifyModifierTCLWith Set.empty
+
+justifyModifierTCLWith
+  :: Set (Text, Text) -- ^ Extra allowed co-composed idioms from `strict.toml`
+  -> Text             -- ^ Modifier lemma
+  -> Text             -- ^ Modifier surface
+  -> Span             -- ^ Modifier span
+  -> AnimacyGrade     -- ^ Required animacy \pi_{req}
+  -> Text             -- ^ Head lemma
+  -> Text             -- ^ Head surface
+  -> Qualia           -- ^ Head qualia \mathcal{Q}(head)
+  -> Span             -- ^ Full modified constituent span
+  -> CoeffectBag
+justifyModifierTCLWith extraIdioms modLemma modSurf modSp reqAnim headLemma headSurf headQ _fullSp
   | reqAnim <= AnimInanimatePassive = emptyBag
   | qAnimacy headQ >= reqAnim       = emptyBag
-  | isCoComposedIdiom (T.toCaseFold modLemma) (T.toCaseFold headLemma) = emptyBag
+  | isCoComposedIdiomWith extraIdioms (T.toCaseFold modLemma) (T.toCaseFold headLemma) = emptyBag
   | otherwise =
       let replacement = suggestAdjectiveRepair (T.toCaseFold modLemma) headQ
           patches =
@@ -176,6 +199,7 @@ justifyModifierTCL modLemma modSurf modSp reqAnim headLemma headSurf headQ _full
                          <> "\" with non-animate \"" <> rep <> "\""
                      , patchTargetSpan = modSp
                      , patchReplacement = rep
+                     , patchApplicability = PatchSafe
                      }
                  ]
                Nothing -> [])
@@ -183,10 +207,11 @@ justifyModifierTCL modLemma modSurf modSp reqAnim headLemma headSurf headQ _full
                    { patchSummary = "Elide anthropomorphic modifier \"" <> modSurf <> "\""
                    , patchTargetSpan = modSp
                    , patchReplacement = ""
+                   , patchApplicability = PatchSafe
                    }
                ]
       in emitDiag Diagnostic
-           { diagCode = E018_AnthropomorphicAnimacy
+           { diagCode = E302_AnthropomorphicAnimacy
            , diagSeverity = SevError
            , diagSpan = modSp
            , diagHeadline =
@@ -224,7 +249,7 @@ justifySubjectTCL verbLemma verbSurf vpSp reqAnim mAdvOrigin subjHead subjSurf s
   -- Case 1: Percolated subject-oriented psychological adverb ("HttpRouter eagerly rejects...")
   | Just (advSurf, advSp) <- mAdvOrigin =
       emitDiag Diagnostic
-        { diagCode = E018_AnthropomorphicAnimacy
+        { diagCode = E302_AnthropomorphicAnimacy
         , diagSeverity = SevError
         , diagSpan = advSp
         , diagHeadline =
@@ -241,6 +266,7 @@ justifySubjectTCL verbLemma verbSurf vpSp reqAnim mAdvOrigin subjHead subjSurf s
                 { patchSummary = "Elide anthropomorphic adverb \"" <> advSurf <> "\""
                 , patchTargetSpan = advSp
                 , patchReplacement = ""
+                , patchApplicability = PatchSafe
                 }
             ]
         }
@@ -254,6 +280,7 @@ justifySubjectTCL verbLemma verbSurf vpSp reqAnim mAdvOrigin subjHead subjSurf s
                     <> "\": replace \"" <> verbSurf <> "\" with \"" <> repVerb <> "\""
                 , patchTargetSpan = vpSp
                 , patchReplacement = repVerb
+                , patchApplicability = PatchSafe
                 }
             | (qualiaRole, repVerb) <- repairs
             ]
@@ -265,7 +292,7 @@ justifySubjectTCL verbLemma verbSurf vpSp reqAnim mAdvOrigin subjHead subjSurf s
               " Nominal Constitutive qualia of \"" <> subjHead <> "\": Q_C = `" <> qc <> "`."
             _ -> ""
       in emitDiag Diagnostic
-           { diagCode = E018_AnthropomorphicAnimacy
+           { diagCode = E302_AnthropomorphicAnimacy
            , diagSeverity = SevError
            , diagSpan = vpSp
            , diagHeadline =

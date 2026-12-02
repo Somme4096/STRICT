@@ -5,6 +5,7 @@ module Strict.Syntax.ChartNF
   ( ChartStats (..)
   , ParseOutcome (..)
   , parseSentenceChartNF
+  , parseSentenceChartNFWith
   ) where
 
 import Data.List (nubBy, sortOn)
@@ -13,6 +14,7 @@ import qualified Data.Map.Strict as Map
 import Data.Ord (Down (..))
 import Data.Text (Text)
 import qualified Data.Text as T
+import Strict.Config (LexiconPolicy, emptyLexiconPolicy)
 import Strict.Env.SymbolTable
 import Strict.Lexicon.Supertagger
 import Strict.Semantics.LogicalForm
@@ -45,19 +47,28 @@ parseSentenceChartNF
   -> Bool -- ^ Also run unconstrained CKY pass to measure spurious ambiguity compression
   -> [Token]
   -> ParseOutcome
-parseSentenceChartNF _ _ [] = ParseOutcome
+parseSentenceChartNF = parseSentenceChartNFWith emptyLexiconPolicy
+
+-- | Policy-aware variant of 'parseSentenceChartNF'.
+parseSentenceChartNFWith
+  :: LexiconPolicy
+  -> SymbolTable
+  -> Bool
+  -> [Token]
+  -> ParseOutcome
+parseSentenceChartNFWith _ _ _ [] = ParseOutcome
   { poPrimaryLF      = Nothing
   , poAllDistinctLFs = []
   , poDiagnostics    = []
   , poStats          = ChartStats 0 0 0 0 0 False
   }
-parseSentenceChartNF symTbl measureRaw toks@(firstTok : _) =
-  let supertags = supertagSentence symTbl toks
+parseSentenceChartNFWith lexPol symTbl measureRaw toks@(firstTok : _) =
+  let supertags = supertagSentenceWith lexPol symTbl toks
       n         = length supertags
-      nfChart   = buildCKYChart symTbl True supertags
+      nfChart   = buildCKYChart lexPol symTbl True supertags
       rawRoots  =
         if measureRaw && n <= 16
-          then length [d | d <- Map.findWithDefault [] (0, n) (buildCKYChart symTbl False supertags)
+          then length [d | d <- Map.findWithDefault [] (0, n) (buildCKYChart lexPol symTbl False supertags)
                          , CatS <- [drvCat d]]
           else 0
       nfRootsDecl =
@@ -124,8 +135,8 @@ parseSentenceChartNF symTbl measureRaw toks@(firstTok : _) =
 -- | Triangular CKY chart indexed by half-open token intervals (i, j) with
 -- 0 <= i < j <= n. Cell deduplication preserves distinct (Cat, RuleTag, SemSig)
 -- states when @enforceNF@ is True, and distinct derivation histories when False.
-buildCKYChart :: SymbolTable -> Bool -> [[Deriv]] -> Map (Int, Int) [Deriv]
-buildCKYChart symTbl enforceNF lexCells =
+buildCKYChart :: LexiconPolicy -> SymbolTable -> Bool -> [[Deriv]] -> Map (Int, Int) [Deriv]
+buildCKYChart lexPol symTbl enforceNF lexCells =
   let n = length lexCells
       initChart = Map.fromList
         [ ((i, i + 1), tags)
@@ -145,7 +156,7 @@ buildCKYChart symTbl enforceNF lexCells =
             | k <- [i + 1 .. j - 1]
             , l <- Map.findWithDefault [] (i, k) chart
             , r <- Map.findWithDefault [] (k, j) chart
-            , d <- tryCombineBinary symTbl enforceNF l r
+            , d <- tryCombineBinaryWith lexPol symTbl enforceNF l r
             ]
           rawCombined = rawCombined0 <> concatMap chierchiaBareShift rawCombined0
           pruned =
@@ -176,7 +187,7 @@ mkAmbiguityDiag :: Span -> SentenceLF -> [SentenceLF] -> Int -> Diagnostic
 mkAmbiguityDiag sp lf1 rest nfCount =
   let readings = map summarizeReading (lf1 : take 2 rest)
   in Diagnostic
-       { diagCode = E014_StructuralAmbiguity
+       { diagCode = E102_StructuralAmbiguity
        , diagSeverity = SevWarning
        , diagSpan = sp
        , diagHeadline =

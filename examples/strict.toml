@@ -6,3 +6,8 @@ RingBuffer = "Container"
 PayloadCodec = "Component"
 ErrNotFound = "Fault"
 ErrInvalidSchema = "Fault"
+
+[rules]
+profile = "standard"
+deny_warnings = false
+forbid = ["E000", "E101"]

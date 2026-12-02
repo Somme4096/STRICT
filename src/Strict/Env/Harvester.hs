@@ -1,24 +1,32 @@
 -- | Exogenous static signature (\Sigma / \Gamma_{ext}) harvester for repository
--- source declarations and `strict.toml` signature manifests.
+-- source declarations, polyglot project manifests, and `strict.toml` manifests.
 --
 -- Soundness invariant: prose documents and inline Markdown `code` spans NEVER
 -- insert entries into \Gamma_{ext}. Every symbol in \Gamma_{ext} originates
--- strictly from an external declaration AST/header or `strict.toml`.
+-- strictly from an external declaration AST/header, build manifest, or `strict.toml`.
 module Strict.Env.Harvester
   ( harvestRepository
+  , harvestRepositoryWith
   , discoverAndHarvestSignature
+  , discoverProjectContext
   , stripLineComment
   , extractDecls
   , parseGlossaryToml
+  , parseCabalManifestTargets
+  , parsePackageJsonTargets
+  , parsePyprojectTargets
+  , parseGoModTargets
   ) where
 
 import Control.Monad (filterM, forM)
 import qualified Data.ByteString as BS
-import Data.Char (isAlpha, isAlphaNum)
+import Data.Char (isAlpha, isAlphaNum, isSpace)
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
+import Strict.Config
 import Strict.Env.SymbolTable
 import Strict.Semantics.Sort
 import System.Directory
@@ -27,7 +35,7 @@ import System.Directory
   , doesFileExist
   , listDirectory
   )
-import System.FilePath (takeDirectory, takeExtension, takeFileName, (</>))
+import System.FilePath (makeRelative, takeDirectory, takeExtension, takeFileName, (</>))
 
 ignoredDirs :: [FilePath]
 ignoredDirs =
@@ -59,24 +67,61 @@ projectMarkers =
   , "build.zig"
   ]
 
--- | Walk upward from a target file's directory (up to 6 levels, stopping before
--- `/home` or `/`) to locate the nearest directory containing `strict.toml`, a
--- project manifest, or `.git`, and harvest \Gamma_{ext}. If none exists or the
--- directory contains only prose with zero declarations, returns 'emptySymbolTable'.
-discoverAndHarvestSignature :: FilePath -> IO (Maybe FilePath, SymbolTable)
-discoverAndHarvestSignature targetFile = do
-  canonTarget <- canonicalizePath targetFile
-  isDir       <- doesDirectoryExist canonTarget
-  let startDir = if isDir then canonTarget else takeDirectory canonTarget
-  mRoot <- climbForRoot 6 startDir
-  case mRoot of
-    Just root -> do
-      tbl <- harvestRepository root
-      pure (Just root, tbl)
+-- | Walk upward from a target path (up to 6 levels, stopping before `/home` or `/`)
+-- to locate the nearest repository root, parse `strict.toml`, harvest `\Gamma_{ext}`
+-- honoring `[harvest]` policies, and bind `[terms]` glossary symbols.
+discoverProjectContext
+  :: Maybe FilePath -- ^ Explicit `--repo` root
+  -> Maybe FilePath -- ^ Explicit `--config` `strict.toml` path
+  -> FilePath       -- ^ Target file or directory path
+  -> IO (Either Text (Maybe FilePath, StrictConfig, SymbolTable))
+discoverProjectContext mExplicitRepo mExplicitConfig targetPath = do
+  mRoot <- case mExplicitRepo of
+    Just dir -> do
+      exists <- doesDirectoryExist dir
+      if exists
+        then Just <$> canonicalizePath dir
+        else pure (Just dir)
     Nothing -> do
-      tbl <- harvestRepository startDir
-      pure (Just startDir, tbl)
+      let probe = if targetPath == "-" then "." else targetPath
+      exists <- (||) <$> doesFileExist probe <*> doesDirectoryExist probe
+      if not exists
+        then pure Nothing
+        else do
+          canonTarget <- canonicalizePath probe
+          isDir       <- doesDirectoryExist canonTarget
+          let startDir = if isDir then canonTarget else takeDirectory canonTarget
+          found <- climbForRoot 6 startDir
+          pure (Just (fromMaybe startDir found))
+
+  cfgRes <- loadStrictConfig mRoot mExplicitConfig
+  case cfgRes of
+    Left err -> pure (Left err)
+    Right cfg -> do
+      tbl0 <- case mRoot of
+        Just root -> harvestRepositoryWith (scHarvest cfg) root
+        Nothing   -> pure emptySymbolTable
+      let cfgFile = fromMaybe "strict.toml" (scSourcePath cfg)
+          glossEntries = glossaryEntriesFromConfig cfgFile cfg
+          tblFinal = foldr insertSymbol tbl0 glossEntries
+      pure (Right (mRoot, cfg, tblFinal))
   where
+    loadStrictConfig :: Maybe FilePath -> Maybe FilePath -> IO (Either Text StrictConfig)
+    loadStrictConfig mRoot = \case
+      Just explicitCfg -> do
+        exists <- doesFileExist explicitCfg
+        if not exists
+          then pure (Left ("Config file does not exist: " <> T.pack explicitCfg))
+          else parseStrictConfig explicitCfg <$> readUtf8Lenient explicitCfg
+      Nothing -> case mRoot of
+        Just root -> do
+          let candidate = root </> "strict.toml"
+          exists <- doesFileExist candidate
+          if exists
+            then parseStrictConfig candidate <$> readUtf8Lenient candidate
+            else pure (Right defaultStrictConfig)
+        Nothing -> pure (Right defaultStrictConfig)
+
     climbForRoot :: Int -> FilePath -> IO (Maybe FilePath)
     climbForRoot 0 _ = pure Nothing
     climbForRoot depth dir
@@ -99,24 +144,39 @@ discoverAndHarvestSignature targetFile = do
                     then pure Nothing
                     else climbForRoot (depth - 1) parent
 
--- | Recursively walk a repository root to populate the closed-world symbol
--- table \Gamma_{ext} strictly from code declarations, manifest binary names,
--- and `strict.toml`.
+-- | Backward-compatible repository signature discovery & harvesting.
+discoverAndHarvestSignature :: FilePath -> IO (Maybe FilePath, SymbolTable)
+discoverAndHarvestSignature targetFile = do
+  res <- discoverProjectContext Nothing Nothing targetFile
+  case res of
+    Right (mRoot, _cfg, tbl) -> pure (mRoot, tbl)
+    Left _                   -> pure (Nothing, emptySymbolTable)
+
+-- | Recursively walk a repository root using default harvest policies.
 harvestRepository :: FilePath -> IO SymbolTable
-harvestRepository rootDir = do
+harvestRepository = harvestRepositoryWith defaultHarvestPolicy
+
+-- | Recursively walk a repository root honoring 'HarvestPolicy' to populate the
+-- closed-world symbol table \Gamma_{ext} strictly from code declarations,
+-- polyglot manifest names, and `strict.toml`.
+harvestRepositoryWith :: HarvestPolicy -> FilePath -> IO SymbolTable
+harvestRepositoryWith hp rootDir = do
   exists <- doesDirectoryExist rootDir
   if not exists
     then pure emptySymbolTable
     else do
       canonRoot <- canonicalizePath rootDir
-      files     <- walkFiles 0 rootDir
+      files     <- walkFiles hp canonRoot 0 canonRoot
       entriesList <- forM files $ \fp ->
         case takeFileName fp of
-          "strict.toml" -> parseGlossaryFile fp
-          "Cargo.toml"  -> parseCargoManifestTargets fp
-          _             -> harvestSourceFile fp
+          "strict.toml"    -> parseGlossaryFile fp
+          "Cargo.toml"     -> parseCargoManifestTargets fp
+          "package.json"   -> parsePackageJsonTargets fp
+          "pyproject.toml" -> parsePyprojectTargets fp
+          "go.mod"         -> parseGoModTargets fp
+          nm | takeExtension nm == ".cabal" -> parseCabalManifestTargets fp
+          _                -> harvestSourceFile fp
       let allDecls = concat entriesList
-          -- When non-empty declarations exist, also bind the repository root name itself
           repoRootEntry =
             [ SymbolEntry
                 { symId         = SymbolId (T.pack (takeFileName canonRoot))
@@ -128,8 +188,8 @@ harvestRepository rootDir = do
             ]
       pure $ foldr insertSymbol emptySymbolTable (repoRootEntry <> allDecls)
 
-walkFiles :: Int -> FilePath -> IO [FilePath]
-walkFiles depth dir
+walkFiles :: HarvestPolicy -> FilePath -> Int -> FilePath -> IO [FilePath]
+walkFiles hp rootDir depth dir
   | depth > 5 = pure []
   | otherwise = do
       names <- listDirectory dir
@@ -140,11 +200,26 @@ walkFiles depth dir
       let srcFiles =
             [ f
             | f <- files
-            , takeExtension f `elem` sourceExtensions
-              || takeFileName f `elem` ["strict.toml", "Cargo.toml"]
+            , isHarvestableFile f
             ]
-      subFiles <- fmap concat $ forM dirs (walkFiles (depth + 1))
+          allowedSubDirs =
+            [ d
+            | d <- dirs
+            , let rel = makeRelative rootDir d
+                  nm  = takeFileName d
+            , nm `notElem` hpExcludeDirs hp
+            , not (any (`matchGlob` rel) (map T.pack (hpExcludeDirs hp)))
+            , depth > 0 || null (hpIncludeDirs hp) || nm `elem` hpIncludeDirs hp || any (`matchGlob` rel) (map T.pack (hpIncludeDirs hp))
+            ]
+      subFiles <- fmap concat $ forM allowedSubDirs (walkFiles hp rootDir (depth + 1))
       pure (srcFiles <> subFiles)
+  where
+    isHarvestableFile f =
+      let ext = takeExtension f
+          nm  = takeFileName f
+      in ext `elem` sourceExtensions
+         || ext == ".cabal"
+         || nm `elem` ["strict.toml", "Cargo.toml", "package.json", "pyproject.toml", "go.mod"]
 
 readUtf8Lenient :: FilePath -> IO Text
 readUtf8Lenient fp = TE.decodeUtf8With lenientDecode <$> BS.readFile fp
@@ -173,8 +248,7 @@ stripLineComment ext ln
   | ext == ".py" = fst (T.breakOn "#" ln)
   | otherwise    = fst (T.breakOn "//" ln)
 
--- | Extract strictly syntactic top-level declarations and HTTP route literals
--- (never arbitrary PascalCase words from comments, docstrings, or expressions).
+-- | Extract strictly syntactic top-level declarations and HTTP route literals.
 extractDecls :: String -> Text -> [Text]
 extractDecls ext rawLine =
   let uncommented = stripLineComment ext rawLine
@@ -234,77 +308,155 @@ extractDecls ext rawLine =
       , let lit = T.takeWhile (\c -> c /= ' ' && c /= '?') seg
       ]
 
--- | Extract explicit crate/binary target names (`name = "..."` under
--- `[package]` or `[[bin]]`) from `Cargo.toml`.
+-- | Extract explicit crate/binary target names (`name = "..."`) from `Cargo.toml`.
 parseCargoManifestTargets :: FilePath -> IO [SymbolEntry]
 parseCargoManifestTargets fp = do
   content <- readUtf8Lenient fp
-  let names = extractCargoNames False (T.lines content)
-  pure
-    [ SymbolEntry
-        { symId         = SymbolId nm
-        , symSort       = Component
-        , symHeadTokens = splitIdentifierTokens nm
-        , symOrigin     = OriginSourceCode fp
-        }
-    | nm <- names
-    , T.length nm >= 2
-    ]
+  let names = extractTomlNames ["[package]", "[[bin]]", "[lib]"] content
+  pure (mkManifestEntries fp names)
+
+-- | Extract package name and executable stanzas from `*.cabal`.
+parseCabalManifestTargets :: FilePath -> IO [SymbolEntry]
+parseCabalManifestTargets fp = do
+  content <- readUtf8Lenient fp
+  let names = concatMap parseLine (T.lines content)
+  pure (mkManifestEntries fp names)
   where
-    extractCargoNames _ [] = []
-    extractCargoNames inPkgOrBin (rawLn : rest) =
+    parseLine rawLn =
+      let ln = T.strip (fst (T.breakOn "--" rawLn))
+          low = T.toCaseFold ln
+      in if "name:" `T.isPrefixOf` low
+           then [T.strip (T.drop 5 ln)]
+           else case T.words low of
+             ("executable" : _) ->
+               case T.words ln of
+                 (_ : nm : _) -> [T.strip nm]
+                 _            -> []
+             _ -> []
+
+-- | Extract `"name"` and `"bin"` target names from `package.json`.
+parsePackageJsonTargets :: FilePath -> IO [SymbolEntry]
+parsePackageJsonTargets fp = do
+  content <- readUtf8Lenient fp
+  let names = concatMap parseLine (T.lines content)
+  pure (mkManifestEntries fp names)
+  where
+    parseLine rawLn =
+      let ln = T.strip rawLn
+      in case extractJsonName ln of
+           Just val ->
+             let clean = T.takeWhile (/= '"') val
+                 tailPkg = snd (T.breakOnEnd "/" clean)
+             in clean : [tailPkg | not (T.null tailPkg) && tailPkg /= clean]
+           _ -> []
+
+    extractJsonName :: Text -> Maybe Text
+    extractJsonName ln =
+      if "\"name\"" `T.isPrefixOf` ln
+        then
+          let (_, afterColon) = T.breakOn ":" ln
+              afterQuote = T.drop 1 (T.dropWhile (/= '"') afterColon)
+          in Just afterQuote
+        else Nothing
+
+-- | Extract package name and script names from `pyproject.toml`.
+parsePyprojectTargets :: FilePath -> IO [SymbolEntry]
+parsePyprojectTargets fp = do
+  content <- readUtf8Lenient fp
+  let pkgNames = extractTomlNames ["[project]", "[tool.poetry]"] content
+      scripts  = extractTomlKeys ["[project.scripts]", "[tool.poetry.scripts]"] content
+  pure (mkManifestEntries fp (pkgNames <> scripts))
+
+-- | Extract Go module name and final path segment from `go.mod`.
+parseGoModTargets :: FilePath -> IO [SymbolEntry]
+parseGoModTargets fp = do
+  content <- readUtf8Lenient fp
+  let mods =
+        [ lastSeg
+        | rawLn <- T.lines content
+        , let ln = T.strip (fst (T.breakOn "//" rawLn))
+        , "module " `T.isPrefixOf` ln
+        , let modPath = T.strip (T.drop 7 ln)
+              lastSeg = snd (T.breakOnEnd "/" modPath)
+        , not (T.null lastSeg)
+        ]
+  pure (mkManifestEntries fp mods)
+
+mkManifestEntries :: FilePath -> [Text] -> [SymbolEntry]
+mkManifestEntries fp names =
+  [ SymbolEntry
+      { symId         = SymbolId nm
+      , symSort       = Component
+      , symHeadTokens = splitIdentifierTokens nm
+      , symOrigin     = OriginSourceCode fp
+      }
+  | nm <- names
+  , T.length nm >= 2
+  , not (T.any isSpace nm)
+  ]
+
+extractTomlNames :: [Text] -> Text -> [Text]
+extractTomlNames activeSections content = go False (T.lines content)
+  where
+    go _ [] = []
+    go active (rawLn : rest) =
       let ln = T.strip (fst (T.breakOn "#" rawLn))
       in if "[" `T.isPrefixOf` ln
-           then
-             let active = ln `elem` ["[package]", "[[bin]]", "[lib]"]
-             in extractCargoNames active rest
-           else if inPkgOrBin && "name" `T.isPrefixOf` ln
+           then go (ln `elem` activeSections) rest
+           else if active && "name" `T.isPrefixOf` ln
              then
                let (_, afterEq) = T.breakOn "=" ln
                    val = T.dropAround (\c -> c == '"' || c == '\'' || c == ' ') (T.drop 1 afterEq)
-               in (if T.null val then id else (val :)) (extractCargoNames inPkgOrBin rest)
-             else extractCargoNames inPkgOrBin rest
+               in (if T.null val then id else (val :)) (go active rest)
+             else go active rest
+
+extractTomlKeys :: [Text] -> Text -> [Text]
+extractTomlKeys activeSections content = go False (T.lines content)
+  where
+    go _ [] = []
+    go active (rawLn : rest) =
+      let ln = T.strip (fst (T.breakOn "#" rawLn))
+      in if "[" `T.isPrefixOf` ln
+           then go (ln `elem` activeSections) rest
+           else if active
+             then case T.breakOn "=" ln of
+               (k, eqRest) | not (T.null eqRest) ->
+                 let k' = T.dropAround (\c -> c == '"' || c == '\'' || c == ' ') k
+                 in (if T.null k' then id else (k' :)) (go active rest)
+               _ -> go active rest
+             else go active rest
 
 parseGlossaryFile :: FilePath -> IO [SymbolEntry]
 parseGlossaryFile fp = parseGlossaryToml fp <$> readUtf8Lenient fp
 
--- | Parse `strict.toml` `[terms]` bindings of the form:
---   HttpRouter = "Endpoint"
---   gateway = "Endpoint"
+-- | Parse `[terms]` bindings from `strict.toml` into 'SymbolEntry' values.
 parseGlossaryToml :: FilePath -> Text -> [SymbolEntry]
 parseGlossaryToml fp content =
+  case parseStrictConfig fp content of
+    Right cfg -> glossaryEntriesFromConfig fp cfg
+    Left _    -> []
+
+glossaryEntriesFromConfig :: FilePath -> StrictConfig -> [SymbolEntry]
+glossaryEntriesFromConfig fp cfg =
   [ SymbolEntry
       { symId         = SymbolId key
       , symSort       = parseSortName val
       , symHeadTokens = splitIdentifierTokens key
       , symOrigin     = OriginGlossary fp
       }
-  | rawLine <- T.lines content
-  , let line = T.strip ( fst (T.breakOn "#" rawLine) )
-  , not (T.null line)
-  , not ("[" `T.isPrefixOf` line)
-  , Just (key, val) <- [parseKeyVal line]
+  | (key, val) <- scTerms cfg
   ]
   where
-    parseKeyVal ln =
-      let (k, rest) = T.breakOn "=" ln
-      in if T.null rest
-           then Nothing
-           else
-             let v = T.dropAround (\c -> c == '"' || c == '\'' || c == ' ') (T.drop 1 rest)
-                 k' = T.strip k
-             in if T.null k' then Nothing else Just (k', v)
-
     parseSortName s = case T.toCaseFold s of
-      "component"   -> Component
-      "endpoint"    -> Endpoint
-      "channel"     -> Channel
-      "data"        -> Data
-      "container"   -> Container
-      "config"      -> Config
-      "process"     -> Process
-      "fault"       -> Fault
-      "metric"      -> Metric
-      "protocol"    -> Protocol
-      "agent"       -> Agent
-      _             -> inferIdentifierSort s
+      "component" -> Component
+      "endpoint"  -> Endpoint
+      "channel"   -> Channel
+      "data"      -> Data
+      "container" -> Container
+      "config"    -> Config
+      "process"   -> Process
+      "fault"     -> Fault
+      "metric"    -> Metric
+      "protocol"  -> Protocol
+      "agent"     -> Agent
+      _           -> inferIdentifierSort s

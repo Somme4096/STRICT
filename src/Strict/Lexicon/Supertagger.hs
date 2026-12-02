@@ -6,9 +6,13 @@ module Strict.Lexicon.Supertagger
   , tokenizeSentences
   , tokenizeSegmentedSentences
   , supertagSentence
+  , supertagSentenceWith
   , lookupAdjective
+  , lookupAdjectiveWith
   , lookupAdverb
+  , lookupAdverbWith
   , lookupVerbEntry
+  , lookupVerbEntryWith
   , architecturalMetaphors
   , lookupStdPrimitive
   , lemmatizeVerb
@@ -19,6 +23,7 @@ import Data.Char (isAlphaNum, isDigit, isSpace, isUpper)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import Strict.Config (LexiconPolicy (..), emptyLexiconPolicy)
 import Strict.Env.SymbolTable
 import Strict.Markdown.CommonMark
   ( ParsedMarkdown (..)
@@ -58,12 +63,13 @@ tokenizeProseSegments segs =
   where
     pieceToTokens :: (Span, PieceKind, Bool, Text) -> [Token]
     pieceToTokens (sp, kind, isFoc, txt) = case kind of
-      PieceSpace -> []
-      PieceCode  ->
+      PieceSpace     -> []
+      PieceDirective -> []
+      PieceCode      ->
         [ Token txt (T.toCaseFold txt) True False isFoc sp ]
-      PieceMath  ->
+      PieceMath      ->
         [ Token txt (T.toCaseFold txt) False True isFoc sp ]
-      PieceText  ->
+      PieceText      ->
         let Pos startLn startCol startOff = spanStart sp
         in scanTokens (spanFile sp) isFoc startLn startCol startOff txt
 
@@ -197,26 +203,51 @@ fuseMultiwordExpressions = \case
       _          -> Nothing
 
 splitOnSentenceTerminators :: [Token] -> [[Token]]
-splitOnSentenceTerminators = go []
+splitOnSentenceTerminators = go 0 []
   where
-    go acc [] = [reverse acc | not (null acc)]
-    go acc (t : ts)
+    go :: Int -> [Token] -> [Token] -> [[Token]]
+    go _ acc [] = [reverse acc | not (null acc)]
+    go pDepth acc (t : ts)
+      | tokSurface t == "(" =
+          let commaTok = t { tokSurface = ",", tokLower = "," }
+          in go (pDepth + 1) (commaTok : acc) ts
+      | tokSurface t == ")" =
+          let commaTok = t { tokSurface = ",", tokLower = "," }
+          in go (max 0 (pDepth - 1)) (commaTok : acc) ts
+      | tokSurface t == ":" =
+          let commaTok = t { tokSurface = ",", tokLower = "," }
+          in go pDepth (commaTok : acc) ts
+      | pDepth > 0 && tokSurface t `elem` [".", ";", "!", "?"] =
+          -- Inside parenthetical citations/clauses (e.g. "(E000; E101; E201)" or "(Eisner 1996; Steedman 2000)"),
+          -- never split into disjoint root sentences.
+          let commaTok = t { tokSurface = ",", tokLower = "," }
+          in go pDepth (commaTok : acc) ts
+      | tokSurface t == "." && isAbbreviationBefore acc =
+          -- Preserve abbreviations like `e.g.`, `i.e.`, `vs.`, `Ch.`, `Fig.`, `et al.`
+          go pDepth acc ts
       | tokSurface t `elem` [".", "!", "?", ";"] =
           let sent = reverse acc
-          in (if null sent then id else (sent :)) (go [] ts)
-      | tokSurface t `elem` ["(", ")", ":"] =
-          -- Treat parenthetical / colon boundaries as comma-level punctuation
-          let commaTok = t { tokSurface = ",", tokLower = "," }
-          in go (commaTok : acc) ts
-      | otherwise = go (t : acc) ts
+          in (if null sent then id else (sent :)) (go pDepth [] ts)
+      | otherwise = go pDepth (t : acc) ts
+
+    isAbbreviationBefore :: [Token] -> Bool
+    isAbbreviationBefore (prev : _) =
+      tokLower prev `elem`
+        [ "e.g", "i.e", "vs", "al", "ch", "sec", "fig", "pp", "vol", "no", "cf", "approx" ]
+    isAbbreviationBefore [] = False
 
 -- | Assign one or more lexical CCG supertags ('Deriv' with 'RLex') to each token
 -- in a sentence under static repository signature \Gamma.
 supertagSentence :: SymbolTable -> [Token] -> [[Deriv]]
-supertagSentence symTbl = map (supertagToken symTbl)
+supertagSentence = supertagSentenceWith emptyLexiconPolicy
 
-supertagToken :: SymbolTable -> Token -> [Deriv]
-supertagToken symTbl Token {..}
+-- | Policy-aware variant of 'supertagSentence' honoring `[lexicon]`
+-- allowlists and denylists from `strict.toml`.
+supertagSentenceWith :: LexiconPolicy -> SymbolTable -> [Token] -> [[Deriv]]
+supertagSentenceWith lexPol symTbl = map (supertagTokenWith lexPol symTbl)
+
+supertagTokenWith :: LexiconPolicy -> SymbolTable -> Token -> [Deriv]
+supertagTokenWith lexPol symTbl Token {..}
   -- 1. Punctuation
   | tokLower == "," =
       [ lexDeriv CatComma SemPunct emptyBag ]
@@ -352,29 +383,34 @@ supertagToken symTbl Token {..}
       [ lexDeriv cat sem emptyBag | (cat, sem) <- prepSpecs ]
 
   -- 10. Lexical Modifiers (Evaluative vs SubsectiveGradable vs Intersective + TCL Animacy!)
-  | Just (mode, reqSort, reqAnim, isPrecond) <- lookupAdjective tokLower =
+  | Just (mode, reqSort, reqAnim, isPrecond) <- lookupAdjectiveWith lexPol tokLower =
       let m = ModSem tokLower tokSurface mode reqSort reqAnim Nothing isPrecond Nothing Nothing
           adjDrv = lexDeriv (Slash Fwd (SlashMeta mode reqSort) (CatN reqSort) (CatN reqSort)) (SemMod m) emptyBag
           -- Dual-category technical noun/adjective ("binary": `binary payload` vs `the original binary`)
           dualNom =
             [ d
             | tokLower == "binary"
-            , d <- openClassSupertags symTbl tokSurface tokLower tokFocused tokSpan
+            , d <- openClassSupertagsWith lexPol symTbl tokSurface tokLower tokFocused tokSpan
             ]
       in adjDrv : dualNom
 
-  | Just (mode, reqSort, reqAnim) <- lookupAdverb tokLower =
+  | Just (mode, reqSort, reqAnim) <- lookupAdverbWith lexPol tokLower =
       let m = ModSem tokLower tokSurface mode reqSort reqAnim Nothing False Nothing Nothing
       in [ lexDeriv (Slash Fwd (SlashMeta mode reqSort) vpCat vpCat) (SemMod m) emptyBag
          , lexDeriv (Slash Bwd (SlashMeta mode reqSort) vpCat vpCat) (SemMod m) emptyBag
          ]
 
   -- 11. Known Verbs (Transitive / Intransitive frames with selectional sorts & TCL animacy)
-  | Just vEntries <- lookupVerbFrames tokLower tokSurface tokSpan =
-      [ lexDeriv cat sem emptyBag | (cat, sem) <- vEntries ]
+  | Just vEntries <- lookupVerbFramesWith lexPol tokLower tokSurface tokSpan =
+      let nounFallback =
+            [ d
+            | tokLower `elem` dualNounVerbs
+            , d <- openClassSupertagsWith lexPol symTbl tokSurface tokLower tokFocused tokSpan
+            ]
+      in [ lexDeriv cat sem emptyBag | (cat, sem) <- vEntries ] <> nounFallback
 
   -- 12. Open-class Morphological & Repository-Grounded Resolution
-  | otherwise = openClassSupertags symTbl tokSurface tokLower tokFocused tokSpan
+  | otherwise = openClassSupertagsWith lexPol symTbl tokSurface tokLower tokFocused tokSpan
   where
     lexDeriv cat sem bag = Deriv
       { drvCat     = cat
@@ -452,7 +488,7 @@ lookupPreposition = \case
            ]
   -- Classic V-vs-N Attachment Ambiguity Prepositions ("with", "for", "from", "on")!
   -- Generates BOTH VP-adjunct and N-adjunct supertags so genuine attachment ambiguity is caught!
-  p | p `elem` ["to", "into"] ->
+  p | p `elem` ["to", "into", "against"] ->
       Just [ ( Slash Fwd (plainSlash TopSort) (Slash Bwd (plainSlash TopSort) vpCat vpCat) (CatNP TopSort)
              , SemPrep p Intersective TopSort False
              )
@@ -466,6 +502,19 @@ lookupPreposition = \case
              )
            ]
   _ -> Nothing
+
+-- | Policy-aware adjective lookup honoring `[lexicon]` allow/deny modifiers.
+lookupAdjectiveWith :: LexiconPolicy -> Text -> Maybe (CollocMode, OntoSort, AnimacyGrade, Bool)
+lookupAdjectiveWith LexiconPolicy {..} w
+  | isJustAdj || not ("ly" `T.isSuffixOf` w)
+  , Set.member w lpAllowModifiers =
+      Just (Intersective, TopSort, AnimInanimatePassive, False)
+  | isJustAdj || not ("ly" `T.isSuffixOf` w)
+  , Set.member w lpDenyEvaluatives =
+      Just (EvaluativeSpeaker, TopSort, AnimInanimatePassive, False)
+  | otherwise = lookupAdjective w
+  where
+    isJustAdj = case lookupAdjective w of Just _ -> True; Nothing -> False
 
 -- | Lexical adjective classification:
 -- (CollocMode, RequiredHeadSort, RequiredTCLAnimacy, IsPrecondViolationAdj).
@@ -501,7 +550,7 @@ lookupAdjective = \case
       [ "nonexistent", "non-existent", "invalid", "malformed", "missing"
       , "unknown", "unrecognized", "unauthenticated", "null", "out-of-bounds"
       ] -> Just (Intersective, Data, AnimInanimatePassive, True)
-  "empty" -> Just (Intersective, Container, AnimInanimatePassive, True)
+  "empty" -> Just (Intersective, Artifact, AnimInanimatePassive, True)
 
   -- 4. Strictly Sort-Restricted Technical Intersective Adjectives (test T-Subsort!)
   "asynchronous" -> Just (Intersective, Eventuality, AnimInanimatePassive, False)
@@ -525,7 +574,27 @@ lookupAdjective = \case
   "external"     -> Just (Intersective, Component,   AnimInanimatePassive, False)
   "incoming"     -> Just (Intersective, Data,        AnimInanimatePassive, False)
   "receiving"    -> Just (Intersective, Component,   AnimInanimatePassive, False)
+  w | w `elem`
+      [ "exogenous", "endogenous", "syntactic", "semantic", "pragmatic"
+      , "discourse", "lexical", "formal", "technical", "inline", "bare"
+      , "complex", "contrastive", "verified", "grounded", "configured"
+      , "weighted", "statistical", "heuristic", "active", "analytical"
+      , "monolithic", "monotonic", "quantitative", "mechanistic", "primary"
+      , "academic", "bibliographic", "closed-world"
+      ] -> Just (Intersective, TopSort, AnimInanimatePassive, False)
   _              -> Nothing
+
+lookupAdverbWith :: LexiconPolicy -> Text -> Maybe (CollocMode, OntoSort, AnimacyGrade)
+lookupAdverbWith lp@LexiconPolicy {..} w
+  | Set.member w lpAllowModifiers =
+      Just (Intersective, TopSort, AnimInanimatePassive)
+  | Set.member w lpDenyEvaluatives =
+      Just (EvaluativeSpeaker, TopSort, AnimInanimatePassive)
+  | "ly" `T.isSuffixOf` w && T.length w > 4
+  , Nothing <- lookupAdverb w
+  , Just (m, _, anim, _) <- lookupAdjectiveWith lp (T.dropEnd 2 w) =
+      Just (m, TopSort, anim)
+  | otherwise = lookupAdverb w
 
 lookupAdverb :: Text -> Maybe (CollocMode, OntoSort, AnimacyGrade)
 lookupAdverb w
@@ -546,6 +615,9 @@ lookupAdverb w
       , "statically", "strictly", "recursively", "incrementally", "directly"
       , "optionally", "automatically", "manually", "locally", "globally"
       , "explicitly", "implicitly", "independently", "first", "only", "already"
+      , "exclusively", "compositionally", "monotonically", "dynamically"
+      , "lexically", "syntactically", "semantically", "pragmatically", "formally"
+      , "typographically", "orthographically", "externally", "internally"
       ] =
       Just (Intersective, TopSort, AnimInanimatePassive)
   | "ly" `T.isSuffixOf` w && T.length w > 4 =
@@ -555,9 +627,9 @@ lookupAdverb w
            Nothing              -> Just (EvaluativeSpeaker, TopSort, AnimInanimatePassive)
   | otherwise = Nothing
 
-lookupVerbFrames :: Text -> Text -> Span -> Maybe [(Cat, SemVal)]
-lookupVerbFrames low surf sp =
-  case lookupVerbEntry (lemmatizeVerb low) of
+lookupVerbFramesWith :: LexiconPolicy -> Text -> Text -> Span -> Maybe [(Cat, SemVal)]
+lookupVerbFramesWith lexPol low surf sp =
+  case lookupVerbEntryWith lexPol (lemmatizeVerb low) of
     Just (lemma, subjSort, subjAnim, objSort, isTr, isIntr, isFault) ->
       let baseVP = VPSem
             { vpPredLemma     = lemma
@@ -576,16 +648,20 @@ lookupVerbFrames low surf sp =
             , vpIsCopula      = False
             , vpDomains       = Set.singleton lemma
             }
+          isGerundForm = "ing" `T.isSuffixOf` low && T.length low > 5
+          -- Participial `-ing` tokens project as gerund Process nominals rather than
+          -- bare finite VPs so comma-participial modifiers ("..., rejecting empty signatures")
+          -- do not falsely capture preceding nominals as subjects.
           trEntry =
             [ (Slash Fwd (plainSlash objSort) vpCat (CatNP objSort), SemTrans baseVP)
-            | isTr
+            | isTr && not isGerundForm
             ]
           intrEntry =
             [ (vpCat, SemVP baseVP)
-            | isIntr
+            | isIntr && not isGerundForm
             ]
           gerundEntries
-            | "ing" `T.isSuffixOf` low =
+            | isGerundForm =
                 [ (Slash Fwd (plainSlash objSort) (CatNP Process) (CatNP objSort), SemGerund lemma)
                 | isTr
                 ]
@@ -595,8 +671,24 @@ lookupVerbFrames low surf sp =
       in Just (trEntry <> intrEntry <> gerundEntries)
     Nothing -> Nothing
 
+lookupVerbEntryWith :: LexiconPolicy -> Text -> Maybe (Text, OntoSort, AnimacyGrade, OntoSort, Bool, Bool, Bool)
+lookupVerbEntryWith LexiconPolicy {..} lemma
+  | Set.member lemma lpDenyAnthropomorphicVerbs =
+      Just (lemma, TopSort, AnimSentient, TopSort, True, True, False)
+  | otherwise = lookupVerbEntry lemma
+
 -- | Subcategorization & TCL Animacy Presupposition Lexicon:
 -- (lemma, SubjSort, SubjAnimacyReq, ObjSort, Transitive?, Intransitive?, IsFaultPredicate?)
+dualNounVerbs :: [Text]
+dualNounVerbs =
+  [ "check", "checks", "rule", "rules", "route", "routes", "run", "runs"
+  , "build", "builds", "update", "updates", "handle", "handles"
+  , "witness", "witnesses", "support", "supports", "return", "returns"
+  , "patch", "patches", "report", "reports", "limit", "limits"
+  , "guard", "guards", "lock", "locks", "stream", "streams"
+  , "cache", "caches", "store", "stores", "index", "indexes", "indices"
+  ]
+
 lookupVerbEntry :: Text -> Maybe (Text, OntoSort, AnimacyGrade, OntoSort, Bool, Bool, Bool)
 lookupVerbEntry = \case
   -- A. Somatic / Corporal / Posture / Perception Verbs (AnimSomatic: "a directory holds files"!)
@@ -629,7 +721,7 @@ lookupVerbEntry = \case
   "talk"       -> Just ("talk",       TopSort,   AnimSentient,         TopSort,  False, True,  False)
   "ask"        -> Just ("ask",        TopSort,   AnimSentient,         TopSort,  True,  True,  False)
   "tell"       -> Just ("tell",       TopSort,   AnimSentient,         TopSort,  True,  False, False)
-  "enter"      -> Just ("enter",      Agent,     AnimSentient,         Data,     True,  False, False)
+  "enter"      -> Just ("enter",      TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
   "supply"     -> Just ("supply",     Agent,     AnimSentient,         Data,     True,  False, False)
   "pass"       -> Just ("pass",       Agent,     AnimTeleoAutomaton,   Data,     True,  True,  False)
 
@@ -711,10 +803,10 @@ lookupVerbEntry = \case
   _            -> Nothing
 
 -- | Open-class nominal / identifier / metaphor / morphological fallback.
-openClassSupertags :: SymbolTable -> Text -> Text -> Bool -> Span -> [Deriv]
-openClassSupertags symTbl surf low isFoc sp =
+openClassSupertagsWith :: LexiconPolicy -> SymbolTable -> Text -> Text -> Bool -> Span -> [Deriv]
+openClassSupertagsWith lexPol symTbl surf low isFoc sp =
   let sing = singularizeNoun low
-      (status, nSort) = classifyNominal symTbl surf low sing
+      (status, nSort) = classifyNominalWith lexPol symTbl surf low sing
       isPrecondNoun = sing `elem` ["invalid", "null", "missing"]
       canBeBareNP =
         isPluralOrMass surf low sing status
@@ -819,24 +911,29 @@ classifyInlineCode symTbl surf low sp
             ]
         _ -> False
 
-classifyNominal :: SymbolTable -> Text -> Text -> Text -> (RefStatus, OntoSort)
-classifyNominal symTbl surf _low sing
+classifyNominalWith :: LexiconPolicy -> SymbolTable -> Text -> Text -> Text -> (RefStatus, OntoSort)
+classifyNominalWith LexiconPolicy {..} symTbl surf low sing
   -- 1. Exact identifier match in exogenous \Gamma_{ext}
   | Just entry <- lookupExactSymbol surf symTbl =
       (Grounded (symId entry), symSort entry)
   | Just entry <- lookupExactSymbol sing symTbl =
       (Grounded (symId entry), symSort entry)
-  -- 2. Architectural Metaphor Blacklist (Unbound unless in \Gamma_{ext}!)
-  | sing `elem` architecturalMetaphors =
+  -- 2. Explicit lexical denylist term (`[lexicon] deny_terms`)
+  | Set.member sing lpDenyTerms || Set.member low lpDenyTerms =
       (UnboundMetaphor sing, inferMetaphorSort sing)
-  -- 3. Unambiguous single-entry head-noun resolution in \Gamma_{ext}
+  -- 3. Architectural Metaphor Blacklist (Unbound unless in \Gamma_{ext} or allowlisted!)
+  | sing `elem` architecturalMetaphors && not (Set.member sing lpAllowMetaphors) =
+      (UnboundMetaphor sing, inferMetaphorSort sing)
+  | sing `elem` architecturalMetaphors && Set.member sing lpAllowMetaphors =
+      (StdPrimitive sing, inferMetaphorSort sing)
+  -- 4. Unambiguous single-entry head-noun resolution in \Gamma_{ext}
   --    (e.g. "router" -> `HttpRouter` iff `HttpRouter` is the UNIQUE *Router in \Gamma_{ext}!)
   | [uniqueEntry] <- lookupByHeadNoun sing symTbl =
       (Grounded (symId uniqueEntry), symSort uniqueEntry)
-  -- 4. Standard CS Primitives & Ontological Nouns
+  -- 5. Standard CS Primitives & Ontological Nouns
   | Just primSort <- lookupStdPrimitive sing =
       (StdPrimitive sing, primSort)
-  -- 5. Unknown open-class noun: receives passive Artifact sort (NOT Component,
+  -- 6. Unknown open-class noun: receives passive Artifact sort (NOT Component,
   --    preventing unearned Component ~> Agent telic coercion & witness forging!)
   | otherwise =
       (OpenTerm sing, Artifact)
@@ -865,7 +962,7 @@ inferMetaphorSort = \case
 
 lookupStdPrimitive :: Text -> Maybe OntoSort
 lookupStdPrimitive = \case
-  w | w `elem` ["request", "response", "payload", "body", "header", "token", "name", "key", "value", "string", "byte", "integer", "int", "field", "argument", "input", "output", "parameter", "record", "message", "packet", "schema", "query", "path", "rule", "struct", "variable", "pointer", "contract", "letter", "code", "tuple"] ->
+  w | w `elem` ["request", "response", "payload", "body", "header", "token", "name", "key", "value", "string", "byte", "integer", "int", "field", "argument", "input", "output", "parameter", "record", "message", "packet", "schema", "query", "path", "rule", "struct", "variable", "pointer", "contract", "letter", "code", "tuple", "signature", "clause", "sentence", "document", "section", "heading", "metaphor", "anaphor", "modifier", "predicate", "symbol", "identifier", "diagnostic", "directive", "pragma", "rationale", "witness", "matrix", "transition", "citation"] ->
       Just Data
   w | w `elem` ["json", "xml", "yaml", "toml", "http", "https", "tcp", "udp", "grpc", "utf-8", "tls", "sql"] ->
       Just Protocol
@@ -875,7 +972,7 @@ lookupStdPrimitive = \case
       Just Fault
   w | w `elem` ["latency", "throughput", "timeout", "memory", "bound", "limit", "rate", "metric", "duration", "overhead"] ->
       Just Metric
-  w | w `elem` ["endpoint", "route", "handler", "router", "server", "client", "service", "parser", "validator", "checker", "module", "component", "worker", "thread", "task", "mutex", "lock", "semaphore", "guard", "binary", "script", "plugin", "package", "app", "tool", "wrapper", "installer", "interface", "timer", "runtime", "daemon", "agent"] ->
+  w | w `elem` ["endpoint", "route", "handler", "router", "server", "client", "service", "parser", "validator", "checker", "module", "component", "worker", "thread", "task", "mutex", "lock", "semaphore", "guard", "binary", "script", "plugin", "package", "app", "tool", "wrapper", "installer", "interface", "timer", "runtime", "daemon", "agent", "type-checker", "linter", "analyzer", "harvester", "unwrapper"] ->
       Just Component
   w | w `elem` ["caller", "user", "operator", "author", "consumer", "producer"] ->
       Just Agent

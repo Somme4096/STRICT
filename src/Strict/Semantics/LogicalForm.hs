@@ -1,7 +1,8 @@
--- | Neo-Davidsonian eventuality logical forms, Segmented Discourse
--- Representation Theory (SDRT) rhetorical relations, Centering grammatical
--- obliqueness hierarchy, and canonical semantic signatures for quotienting
--- spurious categorial derivations.
+-- | Neo-Davidsonian eventuality logical forms (Parsons 1990), Discourse
+-- Representation Theory (Kamp & Reyle 1993), Segmented Discourse
+-- Representation Theory (SDRT) rhetorical relations (Asher & Lascarides 2003),
+-- Centering grammatical obliqueness hierarchy (Grosz, Joshi & Weinstein 1995),
+-- and canonical semantic signatures for quotienting spurious derivations.
 module Strict.Semantics.LogicalForm
   ( Polarity (..)
   , flipPolarity

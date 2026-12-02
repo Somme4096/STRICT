@@ -26,12 +26,20 @@
 --      collapses under >= 5 disjoint (uncoordinated) Embedded-Language islands.
 module Strict.Syntax.Quotation
   ( analyzeAndUnwrapSentenceQuotes
+  , analyzeAndUnwrapSentenceQuotesWith
   , hasObjectLanguageOrthography
   ) where
 
 import Data.Char (isLower)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import Strict.Config
+  ( LexiconPolicy (..)
+  , ThresholdConfig (..)
+  , defaultThresholdConfig
+  , emptyLexiconPolicy
+  )
 import Strict.Env.SymbolTable
   ( SymbolEntry (..)
   , SymbolTable
@@ -42,10 +50,10 @@ import Strict.Lexicon.Supertagger
   ( Token (..)
   , architecturalMetaphors
   , lemmatizeVerb
-  , lookupAdjective
-  , lookupAdverb
+  , lookupAdjectiveWith
+  , lookupAdverbWith
   , lookupStdPrimitive
-  , lookupVerbEntry
+  , lookupVerbEntryWith
   , singularizeNoun
   )
 import Strict.Semantics.Sort (unSymbolId)
@@ -53,20 +61,27 @@ import Strict.Structure.SectionTree (SectionRole (..))
 import Strict.Types.Span
 
 -- | Validate inline `code` quotation syntax across a single sentence's token
--- stream, returning:
---   * the Pottsian use-projected token stream (with cliticized suffixes fused
---     and illicitly quoted matrix words unwrapped so CCG / TCL / Coeffect rules
---     compose cleanly), and
---   * any 'E019_QuotationalAbuse' diagnostics discovered.
+-- stream under default thresholds and lexicon policy.
 analyzeAndUnwrapSentenceQuotes
   :: SymbolTable
   -> SectionRole
   -> [Token]
   -> ([Token], [Diagnostic])
-analyzeAndUnwrapSentenceQuotes symTbl secRole toks0 =
+analyzeAndUnwrapSentenceQuotes =
+  analyzeAndUnwrapSentenceQuotesWith defaultThresholdConfig emptyLexiconPolicy
+
+-- | Policy-aware compositional `code` quotation and code-switching validator.
+analyzeAndUnwrapSentenceQuotesWith
+  :: ThresholdConfig
+  -> LexiconPolicy
+  -> SymbolTable
+  -> SectionRole
+  -> [Token]
+  -> ([Token], [Diagnostic])
+analyzeAndUnwrapSentenceQuotesWith thresh lexPol symTbl secRole toks0 =
   let (toks1, morphDiags) = checkFreeMorphemeConstraint toks0
       (toks2, quoteDiags) = walkContext Nothing False toks1
-      mlfDiags            = checkMLFSaturation secRole toks2
+      mlfDiags            = checkMLFSaturation thresh secRole toks2
   in (toks2, morphDiags <> quoteDiags <> mlfDiags)
   where
     -- Step 1: Poplack (1980) Free-Morpheme Constraint on zero-gap affixation
@@ -145,6 +160,7 @@ analyzeAndUnwrapSentenceQuotes symTbl secRole toks0 =
                         "Unquote hybridized word `" <> stem <> "` + \"" <> suf <> "\""
                     , patchTargetSpan = fullSpan
                     , patchReplacement = stem <> suf
+                    , patchApplicability = PatchSafe
                     }
                 ]
               else
@@ -153,10 +169,11 @@ analyzeAndUnwrapSentenceQuotes symTbl secRole toks0 =
                         "Use analytic plural periphrasis for `" <> stem <> "`"
                     , patchTargetSpan = fullSpan
                     , patchReplacement = "`" <> stem <> "` instances"
+                    , patchApplicability = PatchSafe
                     }
                 ]
       in Diagnostic
-           { diagCode = E019_QuotationalAbuse
+           { diagCode = E101_QuotationalAbuse
            , diagSeverity = SevError
            , diagSpan = fullSpan
            , diagHeadline =
@@ -174,7 +191,7 @@ analyzeAndUnwrapSentenceQuotes symTbl secRole toks0 =
     mkPossessiveCliticDiag tCode clitic fullSpan =
       let stem = tokSurface tCode
       in Diagnostic
-           { diagCode = E019_QuotationalAbuse
+           { diagCode = E101_QuotationalAbuse
            , diagSeverity = SevError
            , diagSpan = fullSpan
            , diagHeadline =
@@ -198,17 +215,15 @@ analyzeAndUnwrapSentenceQuotes symTbl secRole toks0 =
           let low = tokLower t
               inDetNP'
                 | low `elem` englishDeterminers = True
-                | inDetNP && isPrenominalModifier low = True
+                | inDetNP && isPrenominalModifierWith lexPol low = True
                 | otherwise = False
               mPrev' =
-                if isIgnorableAdverb low then mPrev else Just t
+                if isIgnorableAdverbWith lexPol low then mPrev else Just t
               (ts', dRest) = walkContext mPrev' inDetNP' ts
           in (t : ts', dRest)
       | otherwise =
           let mNext = firstNonPunct ts
-              (tOut, mDiag) = inspectCodeToken symTbl mPrev inDetNP mNext t
-              -- After a code token: if it stayed code and a head noun still follows,
-              -- `inDetNP` doesn't matter for non-code head, so reset `inDetNP = False`
+              (tOut, mDiag) = inspectCodeToken lexPol symTbl mPrev inDetNP mNext t
               (ts', dRest) = walkContext (Just tOut) False ts
           in (tOut : ts', maybe dRest (: dRest) mDiag)
 
@@ -222,16 +237,17 @@ analyzeAndUnwrapSentenceQuotes symTbl secRole toks0 =
 -- | Inspect a single backticked `Token` in its immediate syntactic frame
 -- `(mPrev, inDetNP, mNext)`.
 inspectCodeToken
-  :: SymbolTable
+  :: LexiconPolicy
+  -> SymbolTable
   -> Maybe Token
   -> Bool
   -> Maybe Token
   -> Token
   -> (Token, Maybe Diagnostic)
-inspectCodeToken symTbl mPrev inDetNP mNext tok@Token {..}
+inspectCodeToken lexPol@LexiconPolicy {..} symTbl mPrev inDetNP mNext tok@Token {..}
   -- 1. Genuine object-language orthography (`HttpRouter`, `n=15`, `--flag`, `a/b`,
   --    `Cargo.toml`, `XXX_XXXX`, `rdsh web`, 1-char variable `x`, reserved keyword `true`)
-  | hasObjectLanguageOrthography tokSurface tokLower =
+  | hasObjectLanguageOrthographyWith lexPol tokSurface tokLower =
       (tok, Nothing)
 
   -- 2. Prenominal metalinguistic / specifier position before an unquoted classifier
@@ -242,10 +258,10 @@ inspectCodeToken symTbl mPrev inDetNP mNext tok@Token {..}
 
   -- 3. Quine-Potts Mixed-Quotation Category Clash: active Matrix-Language functor,
   --    adverb, evaluative/gradable adjective, or finite/aux-governed verb!
-  | Just functorKind <- classifyQuotedFunctor symTbl mPrev mNext tokSurface tokLower =
+  | Just functorKind <- classifyQuotedFunctor lexPol symTbl mPrev mNext tokSurface tokLower =
       let unwrapped = tok { tokIsCode = False }
           diag = Diagnostic
-            { diagCode = E019_QuotationalAbuse
+            { diagCode = E101_QuotationalAbuse
             , diagSeverity = SevError
             , diagSpan = tokSpan
             , diagHeadline =
@@ -263,6 +279,7 @@ inspectCodeToken symTbl mPrev inDetNP mNext tok@Token {..}
                         "Unquote matrix " <> functorKind <> " `" <> tokSurface <> "`"
                     , patchTargetSpan = tokSpan
                     , patchReplacement = tokSurface
+                    , patchApplicability = PatchSafe
                     }
                 ]
             }
@@ -273,10 +290,12 @@ inspectCodeToken symTbl mPrev inDetNP mNext tok@Token {..}
       (tok, Nothing)
 
   -- 5. Metalinguistic Metaphor Laundering (`the \`gateway\``, `\`orchestrator\``)
-  | sing `elem` architecturalMetaphors =
+  | (sing `elem` architecturalMetaphors && not (Set.member sing lpAllowMetaphors))
+    || Set.member sing lpDenyTerms
+    || Set.member tokLower lpDenyTerms =
       let unwrapped = tok { tokIsCode = False }
           diag = Diagnostic
-            { diagCode = E019_QuotationalAbuse
+            { diagCode = E101_QuotationalAbuse
             , diagSeverity = SevError
             , diagSpan = tokSpan
             , diagHeadline =
@@ -286,12 +305,13 @@ inspectCodeToken symTbl mPrev inDetNP mNext tok@Token {..}
                 "Wrapping natural-language architectural metaphor \"" <> tokSurface
                 <> "\" in monospace backticks when absent from \\Gamma_ext simulates "
                 <> "formal grounding without defining a concrete artifact."
-            , diagAlgorithm = "Potts Register Antipresupposition (T-Quote-Nominal)"
+            , diagAlgorithm = "Heim-Percus Register Antipresupposition & Potts 2D Semantics (T-Quote-Nominal)"
             , diagPatches =
                 [ EditPatch
                     { patchSummary = "Remove vacuous code quotes around \"" <> tokSurface <> "\""
                     , patchTargetSpan = tokSpan
                     , patchReplacement = tokSurface
+                    , patchApplicability = PatchSafe
                     }
                 ]
             }
@@ -308,27 +328,29 @@ inspectCodeToken symTbl mPrev inDetNP mNext tok@Token {..}
                       "Or cite exact-case symbol `" <> unSymbolId (symId e) <> "` from \\Gamma_ext"
                   , patchTargetSpan = tokSpan
                   , patchReplacement = "`" <> unSymbolId (symId e) <> "`"
+                  , patchApplicability = PatchSafe
                   }
               ]
             _ -> []
           diag = Diagnostic
-            { diagCode = E019_QuotationalAbuse
+            { diagCode = E101_QuotationalAbuse
             , diagSeverity = SevError
             , diagSpan = tokSpan
             , diagHeadline =
                 "Vacuous metalinguistic quotation: English determiner selects plain common noun `"
                 <> tokSurface <> "`"
             , diagExplanation =
-                "By Longobardi's (1994) D^0-selection criterion and Potts's (2007) register "
-                <> "antipresupposition, an autonymous code literal is a bare rigid designator "
-                <> "(D^0/NP); quoting ordinary Matrix-Language noun \"" <> tokSurface
-                <> "\" as the head of a determined noun phrase uses monospace as typographic emphasis."
-            , diagAlgorithm = "Longobardi D^0-Selection & Quinean Opacity (T-Quote-Nominal)"
+                "By Heim (1991) / Percus (2006) register antipresupposition, Longobardi's (1994) "
+                <> "D^0-selection criterion, and Potts's (2007) multidimensional quotation semantics, "
+                <> "an autonymous code literal is a bare rigid designator (D^0/NP); quoting ordinary "
+                <> "Matrix-Language noun \"" <> tokSurface <> "\" inside a determined DP misuses monospace."
+            , diagAlgorithm = "Longobardi D^0-Selection & Heim-Percus Antipresupposition (T-Quote-Nominal)"
             , diagPatches =
                 EditPatch
                   { patchSummary = "Unquote plain-English common noun `" <> tokSurface <> "`"
                   , patchTargetSpan = tokSpan
                   , patchReplacement = tokSurface
+                  , patchApplicability = PatchSafe
                   }
                 : caseFixes
             }
@@ -340,7 +362,7 @@ inspectCodeToken symTbl mPrev inDetNP mNext tok@Token {..}
   , isPlainEnglishCommonNoun sing =
       let unwrapped = tok { tokIsCode = False }
           diag = Diagnostic
-            { diagCode = E019_QuotationalAbuse
+            { diagCode = E101_QuotationalAbuse
             , diagSeverity = SevError
             , diagSpan = tokSpan
             , diagHeadline =
@@ -356,6 +378,7 @@ inspectCodeToken symTbl mPrev inDetNP mNext tok@Token {..}
                     { patchSummary = "Unquote plural English noun `" <> tokSurface <> "`"
                     , patchTargetSpan = tokSpan
                     , patchReplacement = tokSurface
+                    , patchApplicability = PatchSafe
                     }
                 ]
             }
@@ -368,17 +391,17 @@ inspectCodeToken symTbl mPrev inDetNP mNext tok@Token {..}
 
 -- | Myers-Scotton (1993) Matrix-Language Frame (MLF) saturation check:
 -- Counts disjoint (non-coordinated) Embedded-Language `code` islands inside a
--- single narrative/conceptual clause.
-checkMLFSaturation :: SectionRole -> [Token] -> [Diagnostic]
-checkMLFSaturation secRole toks
+-- single narrative/conceptual clause (`E103_CodeSwitchingSaturation`).
+checkMLFSaturation :: ThresholdConfig -> SectionRole -> [Token] -> [Diagnostic]
+checkMLFSaturation ThresholdConfig {..} secRole toks
   | secRole `notElem` [RoleConceptual, RoleDocRoot] = []
   | length contentToks < 8 = []
-  | numDisjointIslands >= 5 && codeTokCount * 100 >= length contentToks * 35 =
+  | numDisjointIslands >= tcMlfMaxIslands && codeTokCount * 100 >= length contentToks * tcMlfMinCodePct =
       case (toks, reverse toks) of
         (firstTok : _, lastTok : _) ->
           let sentSpan = mergeSpan (tokSpan firstTok) (tokSpan lastTok)
           in [ Diagnostic
-                 { diagCode = E019_QuotationalAbuse
+                 { diagCode = E103_CodeSwitchingSaturation
                  , diagSeverity = SevWarning
                  , diagSpan = sentSpan
                  , diagHeadline =
@@ -422,10 +445,14 @@ checkMLFSaturation secRole toks
 -- mixed/upper case, digits, underscores, hyphens, paths, dots, operators, spaces
 -- (multi-token CLI commands), 1-char variables, or reserved language literals/keywords.
 hasObjectLanguageOrthography :: Text -> Text -> Bool
-hasObjectLanguageOrthography surf low =
+hasObjectLanguageOrthography = hasObjectLanguageOrthographyWith emptyLexiconPolicy
+
+hasObjectLanguageOrthographyWith :: LexiconPolicy -> Text -> Text -> Bool
+hasObjectLanguageOrthographyWith LexiconPolicy {..} surf low =
   T.length surf <= 1
   || not (T.all isLower surf)
   || low `elem` reservedCodeAtoms
+  || Set.member low lpAllowCodeAtoms
 
 reservedCodeAtoms :: [Text]
 reservedCodeAtoms =
@@ -450,15 +477,15 @@ englishDeterminers =
   , "each", "every", "any", "all", "no", "its", "their", "our", "your"
   ]
 
-isPrenominalModifier :: Text -> Bool
-isPrenominalModifier low =
-  case lookupAdjective low of
+isPrenominalModifierWith :: LexiconPolicy -> Text -> Bool
+isPrenominalModifierWith lexPol low =
+  case lookupAdjectiveWith lexPol low of
     Just _  -> True
     Nothing -> low `elem` ["private", "public", "default", "active", "current", "new", "old", "main", "local", "remote", "single", "multiple"]
 
-isIgnorableAdverb :: Text -> Bool
-isIgnorableAdverb low =
-  case lookupAdverb low of
+isIgnorableAdverbWith :: LexiconPolicy -> Text -> Bool
+isIgnorableAdverbWith lexPol low =
+  case lookupAdverbWith lexPol low of
     Just _  -> True
     Nothing -> low `elem` ["also", "only", "just", "even", "still", "already", "always", "never"]
 
@@ -486,13 +513,14 @@ isMetalinguisticPrenominal = \case
 -- | Detect active Matrix-Language functors, adverbs, prose adjectives, and
 -- finite / auxiliary-governed verbs wrapped in backticks.
 classifyQuotedFunctor
-  :: SymbolTable
+  :: LexiconPolicy
+  -> SymbolTable
   -> Maybe Token
   -> Maybe Token
   -> Text
   -> Text
   -> Maybe Text
-classifyQuotedFunctor symTbl mPrev mNext surf low
+classifyQuotedFunctor lexPol symTbl mPrev mNext surf low
   -- 1. Non-keyword English grammatical functors (prepositions, modals, subordinators)
   | low `elem`
       [ "the", "through", "without", "within", "between", "into", "onto", "upon"
@@ -503,12 +531,12 @@ classifyQuotedFunctor symTbl mPrev mNext surf low
   -- 2. Speaker-oriented / manner / psychological `-ly` adverbs (`gracefully`, `seamlessly`, `eagerly`)
   | "ly" `T.isSuffixOf` low
   , T.length low > 4
-  , Just _ <- lookupAdverb low
+  , Just _ <- lookupAdverbWith lexPol low
   , Nothing <- lookupCaseExactSymbol surf symTbl =
       Just "adverb"
 
   -- 3. Evaluative / gradable / anthropomorphic prose adjectives (`robust`, `seamless`, `fast`, `smart`)
-  | Just _ <- lookupAdjective low
+  | Just _ <- lookupAdjectiveWith lexPol low
   , low `notElem` ["static", "strict", "valid", "optional", "binary", "internal", "external"]
   , Nothing <- lookupCaseExactSymbol surf symTbl =
       Just "adjective"
@@ -516,14 +544,14 @@ classifyQuotedFunctor symTbl mPrev mNext surf low
   -- 4. Inflected finite / participial verbs (`validates`, `holds`, `rejected`)
   --    when NOT a plural common noun in argument position
   | lemma /= low
-  , Just _ <- lookupVerbEntry lemma
+  , Just _ <- lookupVerbEntryWith lexPol lemma
   , Nothing <- lookupCaseExactSymbol surf symTbl
   , not (isNounObjectContext mPrev && isPlainEnglishCommonNoun (singularizeNoun low)) =
       Just "verb"
 
   -- 5. Auxiliary- or modal-governed bare matrix verbs (`will \`validate\` the payload`,
   --    `does not \`support\` XML`)
-  | Just _ <- lookupVerbEntry low
+  | Just _ <- lookupVerbEntryWith lexPol low
   , isAuxOrModalContext mPrev
   , hasNominalContinuation mNext =
       Just "verb"
@@ -543,7 +571,7 @@ classifyQuotedFunctor symTbl mPrev mNext surf low
       Just n ->
         tokIsCode n
         || tokLower n `elem` englishDeterminers
-        || isPrenominalModifier (tokLower n)
+        || isPrenominalModifierWith lexPol (tokLower n)
         || isPlainEnglishCommonNoun (singularizeNoun (tokLower n))
       Nothing -> False
 
@@ -551,7 +579,7 @@ classifyQuotedFunctor symTbl mPrev mNext surf low
       Just p ->
         tokLower p `elem` englishDeterminers
         || tokLower p `elem` ["of", "in", "on", "for", "with", "from", "to", "into", "via", "by", "without"]
-        || (case lookupVerbEntry (lemmatizeVerb (tokLower p)) of Just _ -> True; Nothing -> False)
+        || (case lookupVerbEntryWith lexPol (lemmatizeVerb (tokLower p)) of Just _ -> True; Nothing -> False)
       Nothing -> False
 
 -- | Plain-English common nouns in our CS domain ontology (excluding language

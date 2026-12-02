@@ -1,5 +1,5 @@
--- | Source coordinates, half-open character spans, structured diagnostics,
--- and AST-guided rewrite patches.
+-- | Source coordinates, half-open character spans, banded diagnostic taxonomy,
+-- formal typing judgments, and AST-guided rewrite patches.
 module Strict.Types.Span
   ( Pos (..)
   , Span (..)
@@ -8,17 +8,29 @@ module Strict.Types.Span
   , Located (..)
   , Severity (..)
   , Pillar (..)
+  , pillarName
+  , RuleStability (..)
+  , stabilityName
   , LintCode (..)
+  , allLintCodes
   , lintCodeTag
+  , lintCodeSlug
+  , lintBand
   , lintPillar
   , lintFormalRule
+  , lintDefaultSeverity
+  , lintStability
+  , lintCitation
+  , parseLintSelector
+  , PatchApplicability (..)
   , EditPatch (..)
   , Diagnostic (..)
   ) where
 
 import Data.Text (Text)
+import qualified Data.Text as T
 
--- | 1-indexed line and column coordinates plus 0-indexed byte/char offset.
+-- | 1-indexed line and column coordinates plus 0-indexed character offset.
 data Pos = Pos
   { posLine   :: !Int
   , posCol    :: !Int
@@ -26,7 +38,7 @@ data Pos = Pos
   }
   deriving stock (Eq, Ord, Show)
 
--- | Contiguous source span within a document.
+-- | Contiguous half-open source span within a document.
 data Span = Span
   { spanFile  :: !FilePath
   , spanStart :: !Pos
@@ -56,114 +68,335 @@ data Severity
   | SevInfo
   deriving stock (Eq, Ord, Show)
 
--- | The four static-analysis pillars of STRICT.
+-- | Static-analysis pillars ordered monotonically from most immutable
+-- environmental/syntactic invariants to heuristic document macro-structure.
 data Pillar
-  = PillarSyntax
-  | PillarTerminology
-  | PillarCollocation
-  | PillarRelational
-  | PillarStructure
-  deriving stock (Eq, Ord, Show)
+  = PillarEnvironment  -- ^ Band E0xx: exogenous signature & workspace axioms
+  | PillarSyntax       -- ^ Band E1xx: inline quotation, code-switching & categorial syntax
+  | PillarTerminology  -- ^ Band E2xx: closed-world terminology, aliases & reference
+  | PillarCollocation  -- ^ Band E3xx: selectional sorts, TCL animacy & graded coeffects
+  | PillarRelational   -- ^ Band E4xx: clausal pragmatics, QUD, Centering & Entity Grid
+  | PillarStructure    -- ^ Band E5xx: section-tree partitioning & propositional density
+  deriving stock (Eq, Ord, Enum, Bounded, Show)
 
--- | Formal static-analysis error codes emitted by STRICT passes.
+pillarName :: Pillar -> Text
+pillarName = \case
+  PillarEnvironment -> "Environment"
+  PillarSyntax      -> "Syntax"
+  PillarTerminology -> "Terminology"
+  PillarCollocation -> "Collocation"
+  PillarRelational  -> "Relational"
+  PillarStructure   -> "Structure"
+
+-- | Stability tier of a formal lint rule, separating axiomatic invariants from
+-- threshold-tuned statistical checks.
+data RuleStability
+  = StabilityCore
+  | StabilityStandard
+  | StabilityHeuristic
+  deriving stock (Eq, Ord, Enum, Bounded, Show)
+
+stabilityName :: RuleStability -> Text
+stabilityName = \case
+  StabilityCore      -> "core"
+  StabilityStandard  -> "standard"
+  StabilityHeuristic -> "heuristic"
+
+-- | Formal static-analysis error codes ordered by architectural immutability
+-- across six well-separated bands:
+--   * E0xx: Environment & exogenous signature axioms
+--   * E1xx: Surface syntax, quotation & categorial parsing
+--   * E2xx: Closed-world terminology & endophoric binding
+--   * E3xx: Sort lattice, TCL animacy & graded coeffects
+--   * E4xx: Clause pragmatics & local discourse coherence
+--   * E5xx: Document-tree macro-structure & statistical balance
 data LintCode
   = E000_EmptySignature
-  | E001_UnboundMetaphor
-  | E002_AliasCollision
-  | E003_SelectionalClash
-  | E004_UnwitnessedEvaluative
-  | E005_UnmeasuredGradable
-  | E006_BroadDemonstrative
-  | E007_DanglingAnaphor
-  | E008_UnlicensedNegation
-  | E009_ParatacticAntithesis
-  | E010_RoughShift
-  | E011_EntityGridIncoherence
-  | E012_VacuousConditional
-  | E013_PleonasticPredication
-  | E014_StructuralAmbiguity
-  | E015_SiblingOverlap
-  | E016_SiblingImbalance
-  | E017_PropositionalDilution
-  | E018_AnthropomorphicAnimacy
-  | E019_QuotationalAbuse
+  | E101_QuotationalAbuse
+  | E102_StructuralAmbiguity
+  | E103_CodeSwitchingSaturation
+  | E201_UnboundMetaphor
+  | E202_AliasCollision
+  | E203_DanglingAnaphor
+  | E204_BroadDemonstrative
+  | E301_SelectionalClash
+  | E302_AnthropomorphicAnimacy
+  | E303_UnwitnessedEvaluative
+  | E304_UnmeasuredGradable
+  | E401_VacuousConditional
+  | E402_PleonasticPredication
+  | E403_ParatacticAntithesis
+  | E404_UnlicensedNegation
+  | E405_RoughShift
+  | E406_EntityGridIncoherence
+  | E501_SiblingOverlap
+  | E502_SiblingImbalance
+  | E503_PropositionalDilution
   deriving stock (Eq, Ord, Enum, Bounded, Show)
+
+allLintCodes :: [LintCode]
+allLintCodes = [minBound .. maxBound]
 
 lintCodeTag :: LintCode -> Text
 lintCodeTag = \case
-  E000_EmptySignature        -> "E000"
-  E001_UnboundMetaphor       -> "E001"
-  E002_AliasCollision        -> "E002"
-  E003_SelectionalClash      -> "E003"
-  E004_UnwitnessedEvaluative -> "E004"
-  E005_UnmeasuredGradable    -> "E005"
-  E006_BroadDemonstrative    -> "E006"
-  E007_DanglingAnaphor       -> "E007"
-  E008_UnlicensedNegation    -> "E008"
-  E009_ParatacticAntithesis  -> "E009"
-  E010_RoughShift            -> "E010"
-  E011_EntityGridIncoherence -> "E011"
-  E012_VacuousConditional    -> "E012"
-  E013_PleonasticPredication -> "E013"
-  E014_StructuralAmbiguity   -> "E014"
-  E015_SiblingOverlap        -> "E015"
-  E016_SiblingImbalance      -> "E016"
-  E017_PropositionalDilution -> "E017"
-  E018_AnthropomorphicAnimacy-> "E018"
-  E019_QuotationalAbuse      -> "E019"
+  E000_EmptySignature         -> "E000"
+  E101_QuotationalAbuse       -> "E101"
+  E102_StructuralAmbiguity    -> "E102"
+  E103_CodeSwitchingSaturation-> "E103"
+  E201_UnboundMetaphor        -> "E201"
+  E202_AliasCollision         -> "E202"
+  E203_DanglingAnaphor        -> "E203"
+  E204_BroadDemonstrative     -> "E204"
+  E301_SelectionalClash       -> "E301"
+  E302_AnthropomorphicAnimacy -> "E302"
+  E303_UnwitnessedEvaluative  -> "E303"
+  E304_UnmeasuredGradable     -> "E304"
+  E401_VacuousConditional     -> "E401"
+  E402_PleonasticPredication  -> "E402"
+  E403_ParatacticAntithesis   -> "E403"
+  E404_UnlicensedNegation     -> "E404"
+  E405_RoughShift             -> "E405"
+  E406_EntityGridIncoherence  -> "E406"
+  E501_SiblingOverlap         -> "E501"
+  E502_SiblingImbalance       -> "E502"
+  E503_PropositionalDilution  -> "E503"
+
+lintCodeSlug :: LintCode -> Text
+lintCodeSlug = \case
+  E000_EmptySignature         -> "empty-signature"
+  E101_QuotationalAbuse       -> "quotational-abuse"
+  E102_StructuralAmbiguity    -> "structural-ambiguity"
+  E103_CodeSwitchingSaturation-> "code-switching-saturation"
+  E201_UnboundMetaphor        -> "unbound-metaphor"
+  E202_AliasCollision         -> "alias-collision"
+  E203_DanglingAnaphor        -> "dangling-anaphor"
+  E204_BroadDemonstrative     -> "broad-demonstrative"
+  E301_SelectionalClash       -> "selectional-clash"
+  E302_AnthropomorphicAnimacy -> "anthropomorphic-animacy"
+  E303_UnwitnessedEvaluative  -> "unwitnessed-evaluative"
+  E304_UnmeasuredGradable     -> "unmeasured-gradable"
+  E401_VacuousConditional     -> "vacuous-conditional"
+  E402_PleonasticPredication  -> "pleonastic-predication"
+  E403_ParatacticAntithesis   -> "paratactic-antithesis"
+  E404_UnlicensedNegation     -> "unlicensed-negation"
+  E405_RoughShift             -> "rough-shift"
+  E406_EntityGridIncoherence  -> "entity-grid-incoherence"
+  E501_SiblingOverlap         -> "sibling-overlap"
+  E502_SiblingImbalance       -> "sibling-imbalance"
+  E503_PropositionalDilution  -> "propositional-dilution"
+
+lintBand :: LintCode -> Text
+lintBand = \case
+  E000_EmptySignature         -> "E0xx"
+  E101_QuotationalAbuse       -> "E1xx"
+  E102_StructuralAmbiguity    -> "E1xx"
+  E103_CodeSwitchingSaturation-> "E1xx"
+  E201_UnboundMetaphor        -> "E2xx"
+  E202_AliasCollision         -> "E2xx"
+  E203_DanglingAnaphor        -> "E2xx"
+  E204_BroadDemonstrative     -> "E2xx"
+  E301_SelectionalClash       -> "E3xx"
+  E302_AnthropomorphicAnimacy -> "E3xx"
+  E303_UnwitnessedEvaluative  -> "E3xx"
+  E304_UnmeasuredGradable     -> "E3xx"
+  E401_VacuousConditional     -> "E4xx"
+  E402_PleonasticPredication  -> "E4xx"
+  E403_ParatacticAntithesis   -> "E4xx"
+  E404_UnlicensedNegation     -> "E4xx"
+  E405_RoughShift             -> "E4xx"
+  E406_EntityGridIncoherence  -> "E4xx"
+  E501_SiblingOverlap         -> "E5xx"
+  E502_SiblingImbalance       -> "E5xx"
+  E503_PropositionalDilution  -> "E5xx"
 
 lintPillar :: LintCode -> Pillar
 lintPillar = \case
-  E000_EmptySignature        -> PillarTerminology
-  E001_UnboundMetaphor       -> PillarTerminology
-  E002_AliasCollision        -> PillarTerminology
-  E003_SelectionalClash      -> PillarCollocation
-  E004_UnwitnessedEvaluative -> PillarCollocation
-  E005_UnmeasuredGradable    -> PillarCollocation
-  E006_BroadDemonstrative    -> PillarTerminology
-  E007_DanglingAnaphor       -> PillarTerminology
-  E008_UnlicensedNegation    -> PillarRelational
-  E009_ParatacticAntithesis  -> PillarRelational
-  E010_RoughShift            -> PillarRelational
-  E011_EntityGridIncoherence -> PillarRelational
-  E012_VacuousConditional    -> PillarRelational
-  E013_PleonasticPredication -> PillarRelational
-  E014_StructuralAmbiguity   -> PillarSyntax
-  E015_SiblingOverlap        -> PillarStructure
-  E016_SiblingImbalance      -> PillarStructure
-  E017_PropositionalDilution -> PillarStructure
-  E018_AnthropomorphicAnimacy-> PillarCollocation
-  E019_QuotationalAbuse      -> PillarSyntax
+  E000_EmptySignature         -> PillarEnvironment
+  E101_QuotationalAbuse       -> PillarSyntax
+  E102_StructuralAmbiguity    -> PillarSyntax
+  E103_CodeSwitchingSaturation-> PillarSyntax
+  E201_UnboundMetaphor        -> PillarTerminology
+  E202_AliasCollision         -> PillarTerminology
+  E203_DanglingAnaphor        -> PillarTerminology
+  E204_BroadDemonstrative     -> PillarTerminology
+  E301_SelectionalClash       -> PillarCollocation
+  E302_AnthropomorphicAnimacy -> PillarCollocation
+  E303_UnwitnessedEvaluative  -> PillarCollocation
+  E304_UnmeasuredGradable     -> PillarCollocation
+  E401_VacuousConditional     -> PillarRelational
+  E402_PleonasticPredication  -> PillarRelational
+  E403_ParatacticAntithesis   -> PillarRelational
+  E404_UnlicensedNegation     -> PillarRelational
+  E405_RoughShift             -> PillarRelational
+  E406_EntityGridIncoherence  -> PillarRelational
+  E501_SiblingOverlap         -> PillarStructure
+  E502_SiblingImbalance       -> PillarStructure
+  E503_PropositionalDilution  -> PillarStructure
+
+lintDefaultSeverity :: LintCode -> Severity
+lintDefaultSeverity = \case
+  E000_EmptySignature         -> SevError
+  E101_QuotationalAbuse       -> SevError
+  E102_StructuralAmbiguity    -> SevWarning
+  E103_CodeSwitchingSaturation-> SevWarning
+  E201_UnboundMetaphor        -> SevError
+  E202_AliasCollision         -> SevWarning
+  E203_DanglingAnaphor        -> SevError
+  E204_BroadDemonstrative     -> SevError
+  E301_SelectionalClash       -> SevError
+  E302_AnthropomorphicAnimacy -> SevError
+  E303_UnwitnessedEvaluative  -> SevError
+  E304_UnmeasuredGradable     -> SevWarning
+  E401_VacuousConditional     -> SevError
+  E402_PleonasticPredication  -> SevWarning
+  E403_ParatacticAntithesis   -> SevError
+  E404_UnlicensedNegation     -> SevWarning
+  E405_RoughShift             -> SevWarning
+  E406_EntityGridIncoherence  -> SevWarning
+  E501_SiblingOverlap         -> SevWarning
+  E502_SiblingImbalance       -> SevWarning
+  E503_PropositionalDilution  -> SevWarning
+
+lintStability :: LintCode -> RuleStability
+lintStability = \case
+  E000_EmptySignature         -> StabilityCore
+  E101_QuotationalAbuse       -> StabilityCore
+  E102_StructuralAmbiguity    -> StabilityStandard
+  E103_CodeSwitchingSaturation-> StabilityHeuristic
+  E201_UnboundMetaphor        -> StabilityCore
+  E202_AliasCollision         -> StabilityCore
+  E203_DanglingAnaphor        -> StabilityCore
+  E204_BroadDemonstrative     -> StabilityCore
+  E301_SelectionalClash       -> StabilityCore
+  E302_AnthropomorphicAnimacy -> StabilityCore
+  E303_UnwitnessedEvaluative  -> StabilityStandard
+  E304_UnmeasuredGradable     -> StabilityStandard
+  E401_VacuousConditional     -> StabilityStandard
+  E402_PleonasticPredication  -> StabilityStandard
+  E403_ParatacticAntithesis   -> StabilityStandard
+  E404_UnlicensedNegation     -> StabilityStandard
+  E405_RoughShift             -> StabilityHeuristic
+  E406_EntityGridIncoherence  -> StabilityHeuristic
+  E501_SiblingOverlap         -> StabilityHeuristic
+  E502_SiblingImbalance       -> StabilityHeuristic
+  E503_PropositionalDilution  -> StabilityHeuristic
 
 -- | Name of the formal typing / discourse rule violated.
 lintFormalRule :: LintCode -> Text
 lintFormalRule = \case
-  E000_EmptySignature        -> "T-SigNonEmpty (Exogenous Signature Existence)"
-  E001_UnboundMetaphor       -> "T-Ground (Closed-World Signature)"
-  E002_AliasCollision        -> "T-UniqueLexicalization (Bijective Denotation)"
-  E003_SelectionalClash      -> "T-Subsort (Selectional Lattice Subsumption)"
-  E004_UnwitnessedEvaluative -> "T-EvalDischarge (Speaker-Oriented Coeffect)"
-  E005_UnmeasuredGradable    -> "T-DegreeWitness (Relative Gradable Standard)"
-  E006_BroadDemonstrative    -> "T-EndophoraUnique (DRS Accessibility)"
-  E007_DanglingAnaphor       -> "T-AnaphBound (Non-Empty Antecedent Frontier)"
-  E008_UnlicensedNegation    -> "T-NegQUD (Roberts Asymmetrical QUD Licensing)"
-  E009_ParatacticAntithesis  -> "T-ContrastConn (SDRT Antithesis Realization)"
-  E010_RoughShift            -> "T-Centering (Grosz-Joshi-instein Continuity)"
-  E011_EntityGridIncoherence -> "T-RoleGrid (Barzilay-Lapata Salience Transition)"
-  E012_VacuousConditional    -> "T-StalnakerInf (Non-Zero Presuppositional Gain)"
-  E013_PleonasticPredication -> "T-NonAnalytic (Cognate Theta-Redundancy)"
-  E014_StructuralAmbiguity   -> "T-UniqueLF (Quotiented Attachment Determinism)"
-  E015_SiblingOverlap        -> "T-DisjointSum (Section Partition Orthogonality)"
-  E016_SiblingImbalance      -> "T-BalancedSum (Propositional Entropy Bound)"
-  E017_PropositionalDilution -> "T-GriceQuantity (Eventuality-to-Token Density)"
-  E018_AnthropomorphicAnimacy-> "T-TCL-Animacy (Asher TCL Presupposition & GL Qualia)"
-  E019_QuotationalAbuse      -> "T-Quotation (Quine-Potts Opacity & Myers-Scotton MLF)"
+  E000_EmptySignature         -> "T-SigNonEmpty (Exogenous Signature Existence)"
+  E101_QuotationalAbuse       -> "T-Quotation (Quine-Potts Opacity, Poplack & Longobardi)"
+  E102_StructuralAmbiguity    -> "T-UniqueLF (Quotiented Attachment Determinism)"
+  E103_CodeSwitchingSaturation-> "T-Quote-MLF (Myers-Scotton Matrix-Language Frame)"
+  E201_UnboundMetaphor        -> "T-Ground (Closed-World Signature)"
+  E202_AliasCollision         -> "T-UniqueLexicalization (Bijective Denotation)"
+  E203_DanglingAnaphor        -> "T-AnaphBound (Non-Empty Antecedent Frontier)"
+  E204_BroadDemonstrative     -> "T-EndophoraUnique (DRS Accessibility)"
+  E301_SelectionalClash       -> "T-Subsort (Selectional Lattice Subsumption)"
+  E302_AnthropomorphicAnimacy -> "T-TCL-Animacy (Asher TCL Presupposition & GL Qualia)"
+  E303_UnwitnessedEvaluative  -> "T-EvalDischarge (Speaker-Oriented Coeffect)"
+  E304_UnmeasuredGradable     -> "T-DegreeWitness (Relative Gradable Standard)"
+  E401_VacuousConditional     -> "T-StalnakerInf (Non-Zero Presuppositional Gain)"
+  E402_PleonasticPredication  -> "T-NonAnalytic (Cognate Theta-Redundancy)"
+  E403_ParatacticAntithesis   -> "T-ContrastConn (SDRT Antithesis Realization)"
+  E404_UnlicensedNegation     -> "T-NegQUD (Roberts Asymmetrical QUD Licensing)"
+  E405_RoughShift             -> "T-Centering (Grosz-Joshi-Weinstein Continuity)"
+  E406_EntityGridIncoherence  -> "T-RoleGrid (Barzilay-Lapata Salience Transition)"
+  E501_SiblingOverlap         -> "T-DisjointSum (Section Partition Orthogonality)"
+  E502_SiblingImbalance       -> "T-BalancedSum (Propositional Entropy Bound)"
+  E503_PropositionalDilution  -> "T-GriceQuantity (Eventuality-to-Token Density)"
+
+lintCitation :: LintCode -> Text
+lintCitation = \case
+  E000_EmptySignature         -> "Exogenous Closed-World Signature Assumption"
+  E101_QuotationalAbuse       -> "Quine (1940); Poplack (1980); Longobardi (1994); Heim (1991); Percus (2006); Potts (2007)"
+  E102_StructuralAmbiguity    -> "Eisner (1996); Steedman (2000)"
+  E103_CodeSwitchingSaturation-> "Myers-Scotton (1993)"
+  E201_UnboundMetaphor        -> "Closed-World Signature Typing"
+  E202_AliasCollision         -> "Bijective Referent Lexicalization"
+  E203_DanglingAnaphor        -> "Kamp & Reyle (1993); Grosz, Joshi & Weinstein (1995)"
+  E204_BroadDemonstrative     -> "King (2001); Kamp & Reyle (1993)"
+  E301_SelectionalClash       -> "Pustejovsky (1995)"
+  E302_AnthropomorphicAnimacy -> "Asher (2011); Pustejovsky (1995); Silverstein (1976); Dowty (1991); Levin (1993)"
+  E303_UnwitnessedEvaluative  -> "Kamp & Partee (1995); Potts (2005)"
+  E304_UnmeasuredGradable     -> "Kennedy (2007)"
+  E401_VacuousConditional     -> "Stalnaker (1978); Grice (1975)"
+  E402_PleonasticPredication  -> "Pustejovsky (1995); Grice (1975)"
+  E403_ParatacticAntithesis   -> "Asher & Lascarides (2003); Grosz, Joshi & Weinstein (1995)"
+  E404_UnlicensedNegation     -> "Horn (1989); Roberts (1996/2012); Rooth (1992)"
+  E405_RoughShift             -> "Grosz, Joshi & Weinstein (1995); Grosz & Sidner (1986)"
+  E406_EntityGridIncoherence  -> "Barzilay & Lapata (2008)"
+  E501_SiblingOverlap         -> "Mann & Thompson (1988); Swales (1990); Genette (1997)"
+  E502_SiblingImbalance       -> "Swales (1990); Genette (1997)"
+  E503_PropositionalDilution  -> "Grice (1975); Parsons (1990)"
+
+-- | Resolve a rule code (`E201`), slug (`unbound-metaphor`), band (`E2xx`,
+-- `E2*`, `E2`), pillar (`terminology`, `collocation`, ...), stability group
+-- (`core`, `standard`, `heuristic`), or `"all"`/`"*"` into matching 'LintCode's.
+parseLintSelector :: Text -> Either Text [LintCode]
+parseLintSelector raw =
+  let q = T.toCaseFold (T.strip raw)
+  in if T.null q
+       then Left "Empty rule selector"
+       else case lookupExactCodeOrSlug q of
+         Just c  -> Right [c]
+         Nothing -> case lookupGroupSelector q of
+           Just cs -> Right cs
+           Nothing -> Left ("Unknown rule selector: \"" <> T.strip raw <> "\"")
+  where
+    lookupExactCodeOrSlug q =
+      case [ c | c <- allLintCodes, T.toCaseFold (lintCodeTag c) == q || T.toCaseFold (lintCodeSlug c) == q ] of
+        (c : _) -> Just c
+        []      -> Nothing
+
+    lookupGroupSelector = \case
+      "all"         -> Just allLintCodes
+      "*"           -> Just allLintCodes
+      "e0xx"        -> Just [c | c <- allLintCodes, lintPillar c == PillarEnvironment]
+      "e0*"         -> Just [c | c <- allLintCodes, lintPillar c == PillarEnvironment]
+      "e0"          -> Just [c | c <- allLintCodes, lintPillar c == PillarEnvironment]
+      "environment" -> Just [c | c <- allLintCodes, lintPillar c == PillarEnvironment]
+      "env"         -> Just [c | c <- allLintCodes, lintPillar c == PillarEnvironment]
+      "e1xx"        -> Just [c | c <- allLintCodes, lintPillar c == PillarSyntax]
+      "e1*"         -> Just [c | c <- allLintCodes, lintPillar c == PillarSyntax]
+      "e1"          -> Just [c | c <- allLintCodes, lintPillar c == PillarSyntax]
+      "syntax"      -> Just [c | c <- allLintCodes, lintPillar c == PillarSyntax]
+      "e2xx"        -> Just [c | c <- allLintCodes, lintPillar c == PillarTerminology]
+      "e2*"         -> Just [c | c <- allLintCodes, lintPillar c == PillarTerminology]
+      "e2"          -> Just [c | c <- allLintCodes, lintPillar c == PillarTerminology]
+      "terminology" -> Just [c | c <- allLintCodes, lintPillar c == PillarTerminology]
+      "e3xx"        -> Just [c | c <- allLintCodes, lintPillar c == PillarCollocation]
+      "e3*"         -> Just [c | c <- allLintCodes, lintPillar c == PillarCollocation]
+      "e3"          -> Just [c | c <- allLintCodes, lintPillar c == PillarCollocation]
+      "collocation" -> Just [c | c <- allLintCodes, lintPillar c == PillarCollocation]
+      "semantics"   -> Just [c | c <- allLintCodes, lintPillar c == PillarCollocation]
+      "e4xx"        -> Just [c | c <- allLintCodes, lintPillar c == PillarRelational]
+      "e4*"         -> Just [c | c <- allLintCodes, lintPillar c == PillarRelational]
+      "e4"          -> Just [c | c <- allLintCodes, lintPillar c == PillarRelational]
+      "relational"  -> Just [c | c <- allLintCodes, lintPillar c == PillarRelational]
+      "discourse"   -> Just [c | c <- allLintCodes, lintPillar c == PillarRelational]
+      "pragmatics"  -> Just [c | c <- allLintCodes, lintPillar c == PillarRelational]
+      "e5xx"        -> Just [c | c <- allLintCodes, lintPillar c == PillarStructure]
+      "e5*"         -> Just [c | c <- allLintCodes, lintPillar c == PillarStructure]
+      "e5"          -> Just [c | c <- allLintCodes, lintPillar c == PillarStructure]
+      "structure"   -> Just [c | c <- allLintCodes, lintPillar c == PillarStructure]
+      "core"        -> Just [c | c <- allLintCodes, lintStability c == StabilityCore]
+      "standard"    -> Just [c | c <- allLintCodes, lintStability c == StabilityStandard]
+      "heuristic"   -> Just [c | c <- allLintCodes, lintStability c == StabilityHeuristic]
+      _             -> Nothing
+
+-- | Whether a rewrite patch can be applied mechanically without human slot-filling.
+data PatchApplicability
+  = PatchSafe
+  | PatchPlaceholder
+  deriving stock (Eq, Ord, Show)
 
 -- | Concrete rewrite suggestion attached to a diagnostic.
 data EditPatch = EditPatch
-  { patchSummary     :: !Text
-  , patchTargetSpan  :: !Span
-  , patchReplacement :: !Text
+  { patchSummary       :: !Text
+  , patchTargetSpan    :: !Span
+  , patchReplacement   :: !Text
+  , patchApplicability :: !PatchApplicability
   }
   deriving stock (Eq, Ord, Show)
 
