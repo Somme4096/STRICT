@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    name: Build, Test & Dogfood (GHC ${{ matrix.ghc }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        ghc: ["9.10.1"]
+        cabal: ["3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: haskell-actions/setup@v2
+        id: setup-haskell
+        with:
+          ghc-version: ${{ matrix.ghc }}
+          cabal-version: ${{ matrix.cabal }}
+
+      - name: Cache Cabal store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.setup-haskell.outputs.cabal-store }}
+            dist-newstyle
+          key: ${{ runner.os }}-ghc-${{ matrix.ghc }}-${{ hashFiles('strict.cabal') }}
+          restore-keys: |
+            ${{ runner.os }}-ghc-${{ matrix.ghc }}-
+
+      - name: Update Cabal index & build all targets
+        run: |
+          cabal update
+          cabal build all --enable-tests
+
+      - name: Run formal verification suite
+        run: cabal test --test-show-details=direct
+
+      - name: Validate Cabal package & source tarball
+        run: |
+          cabal check
+          cabal sdist
+
+      - name: Verify STRICT examples and self-dogfooding
+        run: |
+          cabal run strict -- --version
+          cabal run strict -- rules
+          cabal run strict -- explain E201
+          cabal run strict -- check --repo examples/mock_repo examples/clean_spec.md
+          cabal run strict -- check --repo examples/mock_repo --format sarif examples/ai_slop_spec.md > strict.sarif || true
+          python3 -m json.tool strict.sarif > /dev/null

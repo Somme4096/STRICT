@@ -13,6 +13,7 @@ description:
   Barzilay-Lapata Entity Grids, Stalnakerian/Gricean conditional non-vacuity
   checks, and genre-typed section-tree partition metrics.
 license:            MIT
+license-file:       LICENSE
 author:             Somme4096
 maintainer:         somme4096@gmail.com
 homepage:           https://github.com/Somme4096/STRICT

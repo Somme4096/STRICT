@@ -1,6 +1,8 @@
 dist-newstyle/
+release-artifacts/
 .ghc.environment.*
 *.o
 *.hi
 *.hie
 *~
+.DS_Store

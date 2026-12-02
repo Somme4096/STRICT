@@ -1,0 +1,65 @@
+# Project policy and signature manifest for STRICT itself
+
+[terms]
+STRICT = "Component"
+CCG = "Protocol"
+DRS = "Data"
+DRT = "Protocol"
+SDRT = "Protocol"
+QUD = "Data"
+TCL = "Protocol"
+GL = "Protocol"
+RST = "Protocol"
+MLF = "Protocol"
+SARIF = "Protocol"
+GHC = "Component"
+GHC2021 = "Protocol"
+CommonMark = "Protocol"
+GFM = "Protocol"
+Quotation = "Component"
+CenteringQUD = "Component"
+EntityGrid = "Component"
+Informativeness = "Component"
+SectionTree = "Component"
+Pipeline = "Component"
+SymbolTable = "Container"
+Harvester = "Component"
+Supertagger = "Component"
+ChartNF = "Component"
+ShiftReduce = "Component"
+Render = "Component"
+Explain = "Component"
+Fix = "Component"
+Config = "Config"
+Span = "Data"
+mise = "Component"
+
+[rules]
+profile = "standard"
+deny_warnings = false
+forbid = ["E000", "E101", "E201"]
+
+[lexicon]
+allow_metaphors = ["pipeline"]
+allow_modifiers = ["zero-neural", "zero-bit", "first-class", "deterministic", "compact"]
+allow_code_atoms = [
+  "strict", "mise", "sarif", "github", "compact", "text",
+  "allow", "warn", "deny", "forbid", "core", "standard", "heuristic",
+  "rules", "explain", "init", "check", "compare", "harvest"
+]
+
+[files]
+include = ["**/*.md", "**/*.markdown"]
+exclude = [
+  ".git/**",
+  "dist-newstyle/**",
+  "node_modules/**",
+  "target/**",
+  "CHANGELOG.md",
+  "REFERENCES.md",
+  "examples/ai_slop_spec.md"
+]
+
+[harvest]
+include_dirs = ["src", "app"]
+exclude_dirs = ["dist-newstyle", "test"]
