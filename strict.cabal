@@ -21,6 +21,8 @@ category:           Language, Documentation
 build-type:         Simple
 extra-doc-files:
   README.md
+  CHANGELOG.md
+  REFERENCES.md
 
 source-repository head
   type:     git
