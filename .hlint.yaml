@@ -1,31 +1,31 @@
-# Project-wide HLint rules enforcing STRICT formalization invariants:
-# prohibit silent-fallback helpers and partial/crash-escape functions.
+# Project-wide HLint rules enforcing STRICT formalization invariants,
+# prohibiting silent-fallback helpers and partial or crash-escape functions.
 
 - functions:
-  - { name: Prelude.undefined, within: [], message: "Ban undefined; declare unhappy paths as ADTs" }
-  - { name: GHC.Err.undefined, within: [], message: "Ban undefined; declare unhappy paths as ADTs" }
-  - { name: Prelude.error, within: [], message: "Ban error; declare unhappy paths as ADTs" }
-  - { name: GHC.Err.error, within: [], message: "Ban error; declare unhappy paths as ADTs" }
-  - { name: Prelude.errorWithoutStackTrace, within: [], message: "Ban errorWithoutStackTrace; declare unhappy paths as ADTs" }
-  - { name: Data.Maybe.fromMaybe, within: [], message: "Ban silent-fallback fromMaybe; match Just and Nothing explicitly" }
-  - { name: Data.Maybe.fromJust, within: [], message: "Ban partial fromJust; match Just and Nothing explicitly" }
-  - { name: Unsafe.Coerce.unsafeCoerce, within: [], message: "Ban unsafeCoerce; preserve type-safe conversions" }
-  - { name: Prelude.head, within: [], message: "Ban partial Prelude.head; use pattern matching or Data.List.NonEmpty.head" }
-  - { name: Data.List.head, within: [], message: "Ban partial Data.List.head; use pattern matching or Data.List.NonEmpty.head" }
-  - { name: Data.Text.head, within: [], message: "Ban partial Data.Text.head; use Data.Text.uncons" }
-  - { name: Data.ByteString.head, within: [], message: "Ban partial Data.ByteString.head; use Data.ByteString.uncons" }
-  - { name: Prelude.tail, within: [], message: "Ban partial Prelude.tail; use pattern matching or Data.List.NonEmpty.tail" }
-  - { name: Data.List.tail, within: [], message: "Ban partial Data.List.tail; use pattern matching or Data.List.NonEmpty.tail" }
-  - { name: Data.Text.tail, within: [], message: "Ban partial Data.Text.tail; use Data.Text.uncons" }
-  - { name: Data.ByteString.tail, within: [], message: "Ban partial Data.ByteString.tail; use Data.ByteString.uncons" }
-  - { name: Prelude.last, within: [], message: "Ban partial Prelude.last; use pattern matching or Data.List.NonEmpty.last" }
-  - { name: Data.List.last, within: [], message: "Ban partial Data.List.last; use pattern matching or Data.List.NonEmpty.last" }
-  - { name: Prelude.init, within: [], message: "Ban partial Prelude.init; use pattern matching or Data.List.NonEmpty.init" }
-  - { name: Data.List.init, within: [], message: "Ban partial Data.List.init; use pattern matching or Data.List.NonEmpty.init" }
-  - { name: Prelude.!!, within: [], message: "Ban partial indexing (!!); use IntMap/Map or bounded lookup" }
-  - { name: Data.List.!!, within: [], message: "Ban partial indexing (!!); use IntMap/Map or bounded lookup" }
+  - { name: Prelude.undefined, within: [], message: "'Prelude.undefined' is banned. Declare unhappy paths as ADTs." }
+  - { name: GHC.Err.undefined, within: [], message: "'GHC.Err.undefined' is banned. Declare unhappy paths as ADTs." }
+  - { name: Prelude.error, within: [], message: "'Prelude.error' is banned. Declare unhappy paths as ADTs." }
+  - { name: GHC.Err.error, within: [], message: "'GHC.Err.error' is banned. Declare unhappy paths as ADTs." }
+  - { name: Prelude.errorWithoutStackTrace, within: [], message: "'Prelude.errorWithoutStackTrace' is banned. Declare unhappy paths as ADTs." }
+  - { name: Data.Maybe.fromMaybe, within: [], message: "'Data.Maybe.fromMaybe' is banned. Match Just and Nothing explicitly." }
+  - { name: Data.Maybe.fromJust, within: [], message: "'Data.Maybe.fromJust' is banned. Match Just and Nothing explicitly." }
+  - { name: Unsafe.Coerce.unsafeCoerce, within: [], message: "'Unsafe.Coerce.unsafeCoerce' is banned. Preserve type-safe conversions." }
+  - { name: Prelude.head, within: [], message: "'Prelude.head' is banned. Use pattern matching or Data.List.NonEmpty.head." }
+  - { name: Data.List.head, within: [], message: "'Data.List.head' is banned. Use pattern matching or Data.List.NonEmpty.head." }
+  - { name: Data.Text.head, within: [], message: "'Data.Text.head' is banned. Use Data.Text.uncons." }
+  - { name: Data.ByteString.head, within: [], message: "'Data.ByteString.head' is banned. Use Data.ByteString.uncons." }
+  - { name: Prelude.tail, within: [], message: "'Prelude.tail' is banned. Use pattern matching or Data.List.NonEmpty.tail." }
+  - { name: Data.List.tail, within: [], message: "'Data.List.tail' is banned. Use pattern matching or Data.List.NonEmpty.tail." }
+  - { name: Data.Text.tail, within: [], message: "'Data.Text.tail' is banned. Use Data.Text.uncons." }
+  - { name: Data.ByteString.tail, within: [], message: "'Data.ByteString.tail' is banned. Use Data.ByteString.uncons." }
+  - { name: Prelude.last, within: [], message: "'Prelude.last' is banned. Use pattern matching or Data.List.NonEmpty.last." }
+  - { name: Data.List.last, within: [], message: "'Data.List.last' is banned. Use pattern matching or Data.List.NonEmpty.last." }
+  - { name: Prelude.init, within: [], message: "'Prelude.init' is banned. Use pattern matching or Data.List.NonEmpty.init." }
+  - { name: Data.List.init, within: [], message: "'Data.List.init' is banned. Use pattern matching or Data.List.NonEmpty.init." }
+  - { name: Prelude.!!, within: [], message: "'Prelude.!!' is banned. Use IntMap, Map, or bounded lookup." }
+  - { name: Data.List.!!, within: [], message: "'Data.List.!!' is banned. Use IntMap, Map, or bounded lookup." }
 
-# Do not suggest replacing explicit constructor matches with silent-fallback/partial helpers.
+# Do not suggest replacing explicit constructor matches with silent-fallback or partial helpers.
 - ignore: { name: "Replace case with fromMaybe" }
 - ignore: { name: "Use fromMaybe" }
 - ignore: { name: "Replace case with maybe" }
