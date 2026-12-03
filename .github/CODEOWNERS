@@ -1,5 +1,4 @@
 # Require code owner review for repository rules, linting policies,
-# git hooks, toolchain pins, compiler configuration, and CI workflows.
 
 /AGENTS.md                  @Somme4096
 /hk.pkl                     @Somme4096
