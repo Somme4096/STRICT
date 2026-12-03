@@ -176,7 +176,9 @@ classifyHeadingRole numH1 lvl rawTitle
       , "references", "bibliography", "faq", "appendix", "notes", "status"
       ]
     paratextPhrases =
-      [ "see also", "third-party", "release history", "code of conduct" ]
+      [ "see also", "third-party", "release history", "code of conduct"
+      , "in a nutshell", "at a glance"
+      ]
 
     catalogStems =
       [ "plugins", "plugin", "documentation", "docs", "commands", "subcommands"

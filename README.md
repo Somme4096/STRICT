@@ -4,21 +4,49 @@
 
 `STRICT` is a deterministic, zero-neural static type-and-coeffect analyzer and discourse linter for technical English prose, implemented in Haskell (GHC 9.10 / GHC2021). It treats technical documentation as a formal language checked against a repository's closed-world symbol signature $\Gamma$ and a threaded Discourse Representation Structure (DRS) $\Delta$.
 
----
-
 ## In a nutshell
 
-`STRICT` is a compiler-style linter for technical documentation without LLMs or neural models. This linter performs deterministic checks grounded in your repository.
+`STRICT` is a linter for technical English documentation. This linter performs non-grammatical checks based on formal linguistics models.
 
-First, `STRICT` scans your source files, build manifests, and optional `strict.toml` to collect the symbols defined in the project. It then parses your Markdown sections directly with exact source spans and checks each sentence in five layers:
+First, `STRICT` collects declared symbols from your repository. `STRICT` then parses your Markdown sections and checks inline code spans, terminology, predicate-argument types, modifier witnesses, and sentence transitions. When a check fails, `STRICT` emits diagnostics and concrete rewrite patches:
 
-- Inline code and syntax (`E1xx`): catches backtick misuse such as plain English words wrapped in code spans, English suffixes glued onto code spans (`` `HttpRouter`s ``), structural attachment ambiguity, and prose clauses overloaded with disjoint code spans.
-- Grounded terminology and clear references (`E2xx`): flags undefined architectural metaphors ("gateway", "fabric") not tied to a declared symbol or glossary entry, silent synonym drift, dangling pronouns, and ambiguous bare demonstratives ("this", "that") when multiple referents are in scope.
-- Precise claims and wording (`E3xx`): catches sort mismatches, anthropomorphic verbs or modifiers on inanimate artifacts ("a directory holds files", "eagerly rejects"), vacuous validity modifiers ("real symbol", "actually"), and vague evaluative or gradable claims ("robust", "seamless", "fast") lacking a concrete metric or mechanism. <!-- strict-disable-line E302, E305 -- intentional quoted bad-prose examples -->
-- Informative and coherent prose (`E4xx`): flags zero-information error conditionals ("if the key is invalid, an error occurs"), tautologies ("the validator validates inputs"), unmotivated negations, and abrupt topic jumps between adjacent sentences.
-- Balanced document structure (`E5xx`): checks that sibling conceptual sections cover distinct claims with adequate density, while exempting administrative sections (`License`, `Changelog`), reference catalogs, and distinct lifecycle or platform guides.
+```text
+$ cabal run strict -- check --repo examples/mock_repo examples/ai_slop_spec.md
 
----
+examples/ai_slop_spec.md:16:1: error[E401: vacuous-conditional] Vacuous precondition-failure conditional (\Delta I = 0 bits over lexical presupposition)
+  |- Rule: T-StalnakerInf (Non-Zero Presuppositional Gain)  [Stalnaker (1978) Informativeness & Fault Subsumption (T-StalnakerInf)]
+     |
+  16 | If you enter the nonexistent name, there will be an error.
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = note: Antecedent ("you enter the nonexistent name" : PrecondViolation) paired with unrefined consequent ("there will be an error" : GenericFault_\top) merely restates the default partial-function presupposition \neg Precond(x) \Rightarrow Fault_\top without specifying an error constructor in \Gamma, status code, or fallback state.
+  = fix:  Elide zero-information conditional sentence (delete span)
+  = fix:  Refine GenericFault_\top to grounded fault symbol  =>  If you enter the nonexistent name, returns `ErrInvalidSchema`
+
+examples/ai_slop_spec.md:17:33: error[E201: unbound-metaphor] Unbound architectural metaphor "pipeline" not in signature \Gamma_ext or \Delta_def
+  |- Rule: T-Ground (Closed-World Signature)  [Dual-Register Metaphor Repair & Closed-World Signature (T-Ground)]
+     |
+  17 | The asynchronous integer enters the seamless pipeline.
+     |                                 ^^^^^^^^^^^^^^^^^^^^^
+  = note: Closed-world typing rule T-Ground rejects architectural metaphor "pipeline" (inferred sort: Process) when absent from `strict.toml` or prior appositive binding in \Delta_def. Plain-English hypernyms: "process", "queue".
+  = fix:  Replace metaphor "pipeline" with plain-English technical noun "process"  =>  the process
+  = fix:  Replace metaphor "pipeline" with plain-English technical noun "queue"  =>  the queue
+
+examples/ai_slop_spec.md:26:13: error[E302: anthropomorphic-animacy] Animacy clash: predicate "holds" presupposes Somatic[+anim,+corporal], got "directory" : InanimatePassive[-anim,-exec]
+  |- Rule: T-TCL-Animacy (Asher TCL Presupposition & GL Qualia)  [Asher TCL + Pustejovsky Qualia Projection (T-TCL-Animacy)]
+     |
+  26 | A directory holds files.
+     |             ^^^^^
+  = note: In Asher's (2011) TCL + Pustejovsky's (1995) Generative Lexicon, "holds" imposes presupposition \pi(x : Somatic[+anim,+corporal]) and admits no coercive functor from Container. Nominal qualia of "directory": Q_C = `contain`, Q_T = `organize`.
+  = fix:  Project Constitutive (Q_C) qualia of "directory": replace "holds" with "contains"  =>  contains
+
+examples/ai_slop_spec.md:28:23: error[E305: unlicensed-veridical] Unlicensed veridical modifier "real" on "checks" adds zero extensional restriction
+  |- Rule: T-TCL-Veridical (Austin Trouser-Word, TCL Co-Composition & VERUM)  [Austin Trouser-Word, TCL Presupposition & GL Co-Composition (T-TCL-Veridical)]
+     |
+  28 | `HttpRouter` performs real checks.
+     |                       ^^^^
+  = note: By Austin's (1962) trouser-word principle, Partee (2010), and Del Pinal's (2015) Dual Content Semantics in Asher's (2011) TCL, nominal "check" (Q_F = Artifact) already denotes bona fide instances via its formal and constitutive qualia. Without a Pustejovsky (1995) co-composed technical sense (such as "real number" or "actual parameter") or an explicit privative contrast foil (such as "mock", "stub", or "virtual") in the sentence, "real" is vacuous validity emphasis.
+  = fix:  Elide vacuous veridical modifier "real" (delete span)
+```
 
 ## Formal Architecture
 
