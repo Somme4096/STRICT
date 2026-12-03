@@ -522,10 +522,7 @@ parseLintSelector raw =
         , T.toCaseFold (lintCodeTag c) == q || T.toCaseFold (lintCodeSlug c) == q
         ]
 
-    lookupGroupSelector q =
-      case Map.lookup q groupSelectorMap of
-        Just cs -> Just cs
-        Nothing -> Nothing
+    lookupGroupSelector = (`Map.lookup` groupSelectorMap)
 
 -- | Whether a rewrite patch can be applied mechanically without human slot-filling.
 data PatchApplicability

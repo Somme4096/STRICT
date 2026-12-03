@@ -1,4 +1,3 @@
-{-# LANGUAGE FunctionalDependencies #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE NamedFieldPuns #-}
 
@@ -474,7 +473,7 @@ parseCommonMarkDocument fp docText =
          Left (CommonMarkSyntaxError fp (T.pack (show err)))
        Right (CMBlocks rawBlocks) ->
          let resolvedCode =
-               mapMaybe (extractInlineCode lineOffs) (concatMap blockInlinePieces rawBlocks)
+               concatMap (mapMaybe (extractInlineCode lineOffs) . blockInlinePieces) rawBlocks
              directives = extractDirectives fp lineOffs rawBlocks
              sections   = groupIntoSections fp lineOffs rawBlocks
          in Right ParsedMarkdown

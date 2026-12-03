@@ -49,7 +49,7 @@ import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, listToMaybe)
+import Data.Maybe (listToMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -153,8 +153,8 @@ newtype NonEmptySymbolTable = NonEmptySymbolTable
   deriving stock (Eq, Show)
 
 -- | Failure raised when the exogenous repository signature \Gamma_ext is empty.
-data SignatureCheckError
-  = EmptyExogenousSignature !FilePath
+newtype SignatureCheckError
+  = EmptyExogenousSignature FilePath
   deriving stock (Eq, Show)
 
 -- | Render a 'SignatureCheckError' into human-readable text.
@@ -1233,8 +1233,8 @@ renderTypeDump symTbl fp docText =
          ]
       <> [ "  [Centering] S" <> T.pack (show (stIndex tr))
            <> ": Trans=" <> T.pack (show (stTransition tr))
-           <> "  Cp=" <> fromMaybe "none" (stPrefCp tr)
-           <> "  Cb=" <> fromMaybe "bot" (stBackwardCb tr)
+           <> "  Cp=" <> (case stPrefCp tr of Just cp -> cp; Nothing -> "none")
+           <> "  Cb=" <> (case stBackwardCb tr of Just cb -> cb; Nothing -> "bot")
            <> "  QUD={" <> T.intercalate "," (take 6 (Set.toList (stActiveQUD tr))) <> "}"
          | tr <- drTraces saCentering
          ]

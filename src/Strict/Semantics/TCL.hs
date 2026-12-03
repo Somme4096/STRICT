@@ -30,6 +30,7 @@ module Strict.Semantics.TCL
   , suggestAdjectiveRepair
   ) where
 
+import Data.Bifunctor (bimap)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Set (Set)
@@ -307,7 +308,7 @@ isCoComposedIdiomWith :: Set (Text, Text) -> Text -> Text -> Bool
 isCoComposedIdiomWith extraIdioms modRaw headRaw =
   let modLow  = T.toCaseFold modRaw
       headLow = T.toCaseFold headRaw
-      normExtra = Set.map (\(m, h) -> (T.toCaseFold m, T.toCaseFold h)) extraIdioms
+      normExtra = Set.map (bimap T.toCaseFold T.toCaseFold) extraIdioms
   in (modLow, headLow) `Set.member` normExtra
      || (modLow, headLow) `Set.member` defaultCoComposedIdioms
 

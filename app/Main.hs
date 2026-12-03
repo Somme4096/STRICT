@@ -9,7 +9,6 @@ import qualified Data.ByteString as BS
 import Data.List (sortOn)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -170,7 +169,9 @@ runCliCommand cli t0 = case cliCmd cli of
             pure (Right ExitSuccess)
 
   CmdInit -> do
-    let targetDir = fromMaybe "." (cliRepoDir cli)
+    let targetDir = case cliRepoDir cli of
+          Just dir -> dir
+          Nothing  -> "."
         outFile   = targetDir </> "strict.toml"
     exists <- doesFileExist outFile
     if exists && not (cliForce cli)
@@ -200,7 +201,9 @@ runCliCommand cli t0 = case cliCmd cli of
                 pure (Right ExitSuccess)
 
   CmdHarvest -> do
-    let target = fromMaybe "." (cliRepoDir cli)
+    let target = case cliRepoDir cli of
+          Just dir -> dir
+          Nothing  -> "."
     ctxRes <- discoverProjectContext (Just target) (cliConfigPath cli) target
     case ctxRes of
       Left harvErr -> pure (Left (AppHarvesterError harvErr))

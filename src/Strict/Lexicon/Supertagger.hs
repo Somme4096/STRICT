@@ -38,7 +38,7 @@ import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, listToMaybe)
+import Data.Maybe (listToMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -1317,7 +1317,9 @@ classifyInlineCode symTbl surf low sp
   | isEnvOrScreamingConst surf =
       (StdPrimitive surf, Config, emptyBag)
   | isNonIdentifierCodeLiteral surf low =
-      let srt = fromMaybe Data (lookupStdPrimitive low)
+      let srt = case lookupStdPrimitive low of
+            Just foundSort -> foundSort
+            Nothing        -> Data
       in (StdPrimitive surf, srt, emptyBag)
   | otherwise =
       (AutonymousCode surf, inferIdentifierSort surf, emptyBag)

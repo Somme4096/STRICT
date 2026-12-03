@@ -99,7 +99,7 @@ renderLintLevel = \case
   LevelForbid -> "forbid"
 
 -- | Validation failure when parsing a 'LintLevel'.
-data LintLevelParseError = UnknownLintLevel !Text
+newtype LintLevelParseError = UnknownLintLevel Text
   deriving stock (Eq, Show)
 
 -- | Render a 'LintLevelParseError' into human-readable text.
@@ -139,7 +139,7 @@ renderRuleProfile = \case
   ProfileRelaxed  -> "relaxed"
 
 -- | Validation failure when parsing a 'RuleProfile'.
-data RuleProfileParseError = UnknownRuleProfile !Text
+newtype RuleProfileParseError = UnknownRuleProfile Text
   deriving stock (Eq, Show)
 
 -- | Render a 'RuleProfileParseError' into human-readable text.
@@ -968,7 +968,7 @@ parseStrictConfig fp content = do
 
     splitArrayItems :: Text -> Either ConfigErrorReason [Text]
     splitArrayItems =
-      fmap (filter (not . T.null . T.strip) . reverse)
+      fmap (reverse . filter (not . T.null . T.strip))
         . scanWithQuoteState
             (\(cur, items) c ->
               if c == ','
@@ -998,19 +998,20 @@ parseStrictConfig fp content = do
 -- | Strip trailing `#` comments outside quoted TOML string literals.
 stripCommentOutsideQuotes :: Text -> Text
 stripCommentOutsideQuotes raw =
-  either (const raw) id $
-    scanWithQuoteState
-      (\acc c ->
-        if c == '#'
-          then ScanStop (T.pack (reverse acc))
-          else ScanContinue (c : acc))
-      (flip (:))
-      (\acc st -> case st of
-        OutsideQuotes    -> Right (T.pack (reverse acc))
-        InSingleQuote    -> Right (T.pack (reverse acc))
-        InDoubleQuote {} -> Right (T.pack (reverse acc)))
-      ""
-      raw
+  case scanWithQuoteState
+         (\acc c ->
+           if c == '#'
+             then ScanStop (T.pack (reverse acc))
+             else ScanContinue (c : acc))
+         (flip (:))
+         (\acc st -> case st of
+           OutsideQuotes    -> Right (T.pack (reverse acc))
+           InSingleQuote    -> Right (T.pack (reverse acc))
+           InDoubleQuote {} -> Right (T.pack (reverse acc)))
+         ""
+         raw of
+    Left {}        -> raw
+    Right stripped -> stripped
 
 breakEqOutsideQuotes :: Text -> EqBreakResult
 breakEqOutsideQuotes = go OutsideQuotes [] . T.unpack

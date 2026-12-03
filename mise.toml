@@ -1,0 +1,35 @@
+[tools]
+hk = "latest"
+ghcup = "latest"
+hlint = "latest"
+ormolu = "latest"
+"github:fourmolu/fourmolu" = "latest"
+"github:tfausak/cabal-gild" = "latest"
+
+[env]
+GHCUP_USE_XDG_DIRS = "1"
+STACK_XDG = "1"
+
+[tasks.build]
+description = "Build all library, executable, and test targets"
+run = "cabal build all --enable-tests"
+
+[tasks.lint]
+description = "Run HLint across src, app, and test"
+run = "hlint src app test"
+
+[tasks.test]
+description = "Run the full Cabal test suite"
+run = "cabal test --test-show-details=direct"
+
+[tasks.check]
+description = "Run all hk checks"
+run = "hk check --all"
+
+[tasks.pre-commit]
+description = "Run hk pre-commit hook"
+run = "hk run pre-commit"
+
+[tasks.install-hooks]
+description = "Install hk git hooks with mise integration"
+run = "hk install --mise"

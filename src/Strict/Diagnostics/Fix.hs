@@ -242,7 +242,7 @@ applySafeFixes docText diags =
               acc
                 { saConflicts =
                     Map.insertWith
-                      (flip const)
+                      (\_new old -> old)
                       ieDiagIdx
                       (ieDiag, SkipOverlapsApplied (vePatch ieEdit) (vePatch blockingVe))
                       (saConflicts acc)

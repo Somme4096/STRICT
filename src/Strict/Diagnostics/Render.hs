@@ -70,8 +70,8 @@ data OutputFormat
   deriving stock (Eq, Ord, Show)
 
 -- | Explicit failure returned when parsing an unrecognized @--format@ value.
-data OutputFormatError
-  = UnknownOutputFormat !Text
+newtype OutputFormatError
+  = UnknownOutputFormat Text
   deriving stock (Eq, Show)
 
 -- | Render an 'OutputFormatError' into human-readable CLI diagnostic text.

@@ -1,0 +1,12 @@
+# Require code owner review for repository rules, linting policies,
+# git hooks, toolchain pins, compiler configuration, and CI workflows.
+
+/AGENTS.md                  @Somme4096
+/hk.pkl                     @Somme4096
+/.hlint.yaml                @Somme4096
+/mise.toml                  @Somme4096
+/strict.toml                @Somme4096
+/strict.cabal               @Somme4096
+/cabal.project              @Somme4096
+/.github/CODEOWNERS         @Somme4096
+/.github/workflows/         @Somme4096

@@ -4,7 +4,7 @@ module Main (main) where
 
 import Control.Exception (bracket)
 import qualified Data.ByteString as BS
-import Data.Char (chr, ord)
+import Data.Char (chr, isDigit, ord)
 import Data.List (isInfixOf)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
@@ -210,19 +210,19 @@ isJsonWhitespace ch =
   ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
 
 isAsciiDecDigit :: Char -> Bool
-isAsciiDecDigit ch = ch >= '0' && ch <= '9'
+isAsciiDecDigit = isDigit
 
 asciiDigitValue :: Char -> Maybe Int
 asciiDigitValue ch
-  | ch >= '0' && ch <= '9' = Just (ord ch - ord '0')
-  | otherwise              = Nothing
+  | isDigit ch = Just (ord ch - ord '0')
+  | otherwise  = Nothing
 
 hexDigitValue :: Char -> Maybe Int
 hexDigitValue ch
-  | ch >= '0' && ch <= '9' = Just (ord ch - ord '0')
-  | ch >= 'a' && ch <= 'f' = Just (10 + ord ch - ord 'a')
-  | ch >= 'A' && ch <= 'F' = Just (10 + ord ch - ord 'A')
-  | otherwise              = Nothing
+  | isDigit ch               = Just (ord ch - ord '0')
+  | ch >= 'a' && ch <= 'f'   = Just (10 + ord ch - ord 'a')
+  | ch >= 'A' && ch <= 'F'   = Just (10 + ord ch - ord 'A')
+  | otherwise                = Nothing
 
 skipJsonWs :: JsonCursor -> JsonCursor
 skipJsonWs cur@JsonCursor { jcOffset, jcRemaining } =
@@ -799,7 +799,7 @@ existingLinguisticTests =
          (assertMember "E102" E102_StructuralAmbiguity (lintCodes ppAmbigDoc))
      , testPure "10. Beam-16 Shift-Reduce agrees with CKY NF on canonical logical form" $
          expectRight "tokenizeSentences"
-           (\sents -> case sents of
+           (\case
              [] -> TestFail "tokenizeSentences returned empty list"
              (multiModSent : _extra) ->
                let nfOut = parseSentenceChartNF mockRepoSymbols True multiModSent
@@ -947,7 +947,7 @@ existingLinguisticTests =
             ])
      , testPure "54. TOML parser preserves quoted # inside keys and strips inline comments" $
          expectRight "parseStrictConfig fullToml"
-           (\parsedCfg -> assertMember "quoted key" ("@org/router#v2", Endpoint) (scTerms parsedCfg))
+           (assertMember "quoted key" ("@org/router#v2", Endpoint) . scTerms)
            parsedCfgRes
      , testPure "55. TOML parser rejects unknown rule selectors loudly" $
          case parseStrictConfig "bad.toml" "[rules]\nE999 = \"allow\"" of
@@ -961,10 +961,11 @@ existingLinguisticTests =
            Right cfg     -> TestFail ("expected Left ConfigParseError, got Right " <> T.pack (show cfg))
      , testPure "57. LevelForbid monotonicity prevents CLI --allow from weakening a forbidden rule" $
          expectRight "parseStrictConfig fullToml"
-           (\parsedCfg ->
-             expectRight "mergeRuleCLI"
+           ( expectRight "mergeRuleCLI"
                (\rp' -> assertEq "E303 stays LevelForbid" LevelForbid (effectiveLintLevel rp' E303_UnwitnessedEvaluative))
-               (mergeRuleCLI [LintLevelOverride "E303" LevelAllow] (scRules parsedCfg)))
+               . mergeRuleCLI [LintLevelOverride "E303" LevelAllow]
+               . scRules
+           )
            parsedCfgRes
      , testPure "58. ProfileRelaxed suppresses heuristic rules (E405, E501) while keeping core rules active" $
          let relaxedCfg = defaultStrictConfig { scRules = defaultRulePolicy { rpProfile = ProfileRelaxed } }
@@ -1102,7 +1103,7 @@ existingLinguisticTests =
             ])
      , testPure "79. Tokenizer keeps parenthetical semicolons and abbreviations in a single sentence" $
          expectRight "tokenizeSentences abbrev"
-           (\abbrevSents -> assertEq "sentence count" 1 (length abbrevSents))
+           (assertEq "sentence count" 1 . length)
            (tokenizeSentences "abbr.md" 1 abbrevAndParenDoc)
      , testPure "80. Adjective 'empty' applies cleanly to Artifact nouns without false E301"
          (assertNotMember "no E301" E301_SelectionalClash (lintCodes emptySigProse))
@@ -1612,13 +1613,13 @@ syntaxAndParserNegativeTests =
          (assertAll "tokenizer edge cases"
             [ assertEq "unterminated O(n across newline" 1 (length (tokenizeProseSegments rawNewlineComplexitySeg))
             , expectRight "unterminated O(n at EOF"
-                (\sents -> assertEq "1 sentence" 1 (length sents))
+                (assertEq "1 sentence" 1 . length)
                 (tokenizeSentences "o.md" 1 unterminatedOComplexity)
             , expectRight "unclosed '('"
-                (\sents -> assertEq "1 sentence" 1 (length sents))
+                (assertEq "1 sentence" 1 . length)
                 (tokenizeSentences "p.md" 1 unclosedParenDoc)
             , expectRight "backticked '(' and '.'"
-                (\sents -> assertEq "does not split prematurely" 1 (length sents))
+                (assertEq "does not split prematurely" 1 . length)
                 (tokenizeSentences "bp.md" 1 backtickedPunctDoc)
             ])
 
@@ -1638,7 +1639,7 @@ syntaxAndParserNegativeTests =
             , assertNotMember "E303 absent with ErrNotFound in O(1)" E303_UnwitnessedEvaluative (lintCodes condWithErrAndO1)
             , assertNotMember "E401 discharged by in O(1) alone" E401_VacuousConditional (lintCodes condWithO1Only)
             , expectRight "tokenize simpleO1FaultSent"
-                (\sents -> case sents of
+                (\case
                    [] -> TestFail "empty sentence list"
                    (sent : _more) -> case poPrimaryLF (parseSentenceChartNF mockRepoSymbols False sent) of
                      Nothing -> TestFail "expected parse for 'HttpRouter fails in O(1).'"
@@ -1729,7 +1730,7 @@ discourseAndAllLintCodeTests =
          (assertAll "no If If prefix"
             [ assertBool "E401 fires" (not (null ifCondDiags))
             , assertBool "no If If in patches"
-                (all (\d -> all (\p -> not ("If If " `T.isPrefixOf` patchReplacement p)) (diagPatches d)) ifCondDiags)
+                (all (all (\p -> not ("If If " `T.isPrefixOf` patchReplacement p)) . diagPatches) ifCondDiags)
             ])
 
      , testPure "E202_AliasCollision fires on distinct head nouns for the same SymbolId"

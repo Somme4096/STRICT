@@ -25,7 +25,7 @@ import Data.List (isPrefixOf)
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, listToMaybe)
+import Data.Maybe (listToMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -489,7 +489,9 @@ mergeCliConfig
     }
   cfg0 = do
   let rp0 = scRules cfg0
-      prof' = fromMaybe (rpProfile rp0) cliProfileOverride
+      prof' = case cliProfileOverride of
+        Just prof -> prof
+        Nothing   -> rpProfile rp0
   sel' <- case cliSelectSelectors of
     [] -> Right (rpSelect rp0)
     (firstSel : restSels) -> do

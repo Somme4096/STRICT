@@ -23,6 +23,7 @@ module Strict.Syntax.ShiftReduce
   , parseSentenceShiftReduceWith
   ) where
 
+import Data.Bifunctor (second)
 import Data.List (sortOn)
 import qualified Data.List as List
 import Data.List.NonEmpty (NonEmpty (..))
@@ -42,7 +43,7 @@ import Strict.Syntax.CCG
 import Strict.Types.Span
 
 -- | Validation failure when constructing a positive 'BeamWidth'.
-data BeamWidthError = NonPositiveBeamWidth !Int
+newtype BeamWidthError = NonPositiveBeamWidth Int
   deriving stock (Eq, Show)
 
 -- | Render a 'BeamWidthError' into human-readable text.
@@ -496,7 +497,7 @@ parseSentenceShiftReduceWith lexPol symTbl beamW toksNE =
       SemDet detSurf mPol mDeic ->
         KeyDet detSurf mPol mDeic
       SemMod ModSem { msLemma, msMode, msOblique, msAttaches } ->
-        KeyMod msLemma msMode (fmap (\(p, e) -> (p, entityKey e)) msOblique) msAttaches
+        KeyMod msLemma msMode (fmap (second entityKey) msOblique) msAttaches
       SemVP VPSem { vpPredLemma, vpTheme, vpObliques, vpAttaches, vpPolarity } ->
         KeyVP
           vpPredLemma

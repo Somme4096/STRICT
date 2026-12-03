@@ -1,0 +1,31 @@
+amends "package://github.com/jdx/hk/releases/download/v2.13.0/hk@2.13.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.13.0/hk@2.13.0#/Builtins.pkl"
+
+local check_steps = new Mapping<String, Step> {
+    ["hlint"] {
+        check = "hlint src app test"
+    }
+    ["cabal-test"] {
+        check = "cabal test --test-show-details=direct"
+    }
+}
+
+hooks {
+    ["pre-commit"] {
+        steps = check_steps
+    }
+
+    ["commit-msg"] {
+        steps {
+            ["conventional-commit"] = Builtins.check_conventional_commit
+        }
+    }
+
+    ["pre-push"] {
+        steps = check_steps
+    }
+
+    ["check"] {
+        steps = check_steps
+    }
+}

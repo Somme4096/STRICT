@@ -44,11 +44,11 @@ module Strict.Semantics.Sort
   , dischargeClauseEffects
   ) where
 
+import Data.Foldable (find)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Strict.Types.Span
@@ -110,7 +110,7 @@ data OntoSort
   deriving stock (Eq, Ord, Enum, Bounded, Show)
 
 -- | Validation failure when parsing an 'OntoSort' from text.
-data SortParseError = UnknownSortName !Text
+newtype SortParseError = UnknownSortName Text
   deriving stock (Eq, Show)
 
 -- | Render a 'SortParseError' into human-readable text.
@@ -215,7 +215,9 @@ joinSort s1 s2
   | isSubsort s2 s1 = s1
   | otherwise =
       let a2 = NE.toList (ancestorsNE s2)
-      in fromMaybe TopSort (listToMaybe (NE.filter (`elem` a2) (ancestorsNE s1)))
+      in case find (`elem` a2) (ancestorsNE s1) of
+           Just lub -> lub
+           Nothing  -> TopSort
 
 -- | Greatest lower bound (\sqcap) in (\mathcal{K}, \sqsubseteq).
 meetSort :: OntoSort -> OntoSort -> OntoSort

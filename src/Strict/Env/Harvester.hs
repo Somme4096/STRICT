@@ -38,7 +38,7 @@ import Data.Char (isAlpha, isAlphaNum, isSpace, toLower)
 import Data.Either (partitionEithers)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isJust, listToMaybe)
+import Data.Maybe (isJust, listToMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -187,7 +187,9 @@ discoverProjectContext mExplicitRepo mExplicitConfig targetPath = do
           case tblRes of
             Left err -> pure (Left err)
             Right tbl0 -> do
-              let cfgFile      = fromMaybe "strict.toml" (scSourcePath cfg)
+              let cfgFile = case scSourcePath cfg of
+                    Just srcPath -> srcPath
+                    Nothing      -> "strict.toml"
                   glossEntries = glossaryEntriesFromConfig cfgFile cfg
                   tblFinal     = foldr insertSymbol tbl0 glossEntries
               pure $ Right ProjectContext
@@ -224,7 +226,9 @@ discoverProjectContext mExplicitRepo mExplicitConfig targetPath = do
                 climbRes <- climbForRoot 6 startDir
                 pure $ case climbRes of
                   Left err    -> Left err
-                  Right found -> Right (Just (fromMaybe startDir found))
+                  Right found -> Right $ Just $ case found of
+                    Just rootDir -> rootDir
+                    Nothing      -> startDir
 
     loadStrictConfig :: Maybe FilePath -> Maybe FilePath -> IO (Either HarvesterError StrictConfig)
     loadStrictConfig mRoot = \case
@@ -405,12 +409,12 @@ walkFiles hp rootDir initVisited phase dir = do
                 nm  = takeFileName p
                 isExcluded =
                   nm `elem` hpExcludeDirs hp
-                  || any (`matchGlob` rel) (map T.pack (hpExcludeDirs hp))
+                  || any ((`matchGlob` rel) . T.pack) (hpExcludeDirs hp)
                 isAllowedAtPhase = case phase of
                   WalkAtRoot ->
                     null (hpIncludeDirs hp)
                     || nm `elem` hpIncludeDirs hp
-                    || any (`matchGlob` rel) (map T.pack (hpIncludeDirs hp))
+                    || any ((`matchGlob` rel) . T.pack) (hpIncludeDirs hp)
                   WalkBelowRoot {} -> True
             in if isExcluded || not isAllowedAtPhase
                  then walkEntries visited rest acc
@@ -637,7 +641,10 @@ stripSourceComments lang = T.pack . go LexCode . T.unpack
 -- | Strip comments outside string literals for the language identified by extension.
 stripLineComment :: String -> Text -> Text
 stripLineComment ext =
-  stripSourceComments (fromMaybe LangCFamily (sourceLanguageFromExt ext))
+  let lang = case sourceLanguageFromExt ext of
+        Just foundLang -> foundLang
+        Nothing        -> LangCFamily
+  in stripSourceComments lang
 
 -- | Extract strictly syntactic top-level declarations and HTTP route literals.
 extractDecls :: String -> Text -> [Text]
