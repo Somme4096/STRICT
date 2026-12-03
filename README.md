@@ -6,7 +6,7 @@
 
 ## In a nutshell
 
-`STRICT` is a linter for technical English documentation. This linter performs non-grammatical checks based on formal linguistics models that usual grammar checker cannot detect. For example, STRICT catches semantic errors such as undeclared symbol references, unsupported evaluative claims, dangling pronouns, and vacuous error statements.
+`STRICT` is a linter for technical English documentation. `STRICT` performs non-grammatical checks based on formal linguistics models that usual grammar checkers cannot detect. `STRICT` enforces code-documentation consistency, modifier witnesses, animacy rules, and discourse coherence.
 
 ```console
 $ strict check --repo examples/mock_repo examples/ai_slop_spec.md
