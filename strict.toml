@@ -55,7 +55,6 @@ exclude = [
   "dist-newstyle/**",
   "node_modules/**",
   "target/**",
-  "CHANGELOG.md",
   "examples/ai_slop_spec.md"
 ]
 

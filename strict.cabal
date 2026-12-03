@@ -22,7 +22,6 @@ category:           Language, Documentation
 build-type:         Simple
 extra-doc-files:
   README.md
-  CHANGELOG.md
   bibliography.bib
 
 source-repository head
