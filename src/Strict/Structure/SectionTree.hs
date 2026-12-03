@@ -172,7 +172,7 @@ classifyHeadingRole numH1 lvl rawTitle
     paratextStems =
       [ "license", "licensing", "credits", "credit", "acknowledgments"
       , "acknowledgements", "authors", "author", "changelog", "contributing"
-      , "contributors", "support", "security", "citation", "citing"
+      , "contributors", "development", "support", "security", "citation", "citing"
       , "references", "bibliography", "faq", "appendix", "notes", "status"
       ]
     paratextPhrases =
