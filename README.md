@@ -6,12 +6,10 @@
 
 ## In a nutshell
 
-`STRICT` is a linter for technical English documentation. This linter performs non-grammatical checks based on formal linguistics models.
+`STRICT` is a linter for technical English documentation. This linter performs non-grammatical checks based on formal linguistics models that usual grammar checker cannot detect. For example, STRICT catches semantic errors such as undeclared symbol references, unsupported evaluative claims, dangling pronouns, and vacuous error statements.
 
-First, `STRICT` collects declared symbols from your repository. `STRICT` then parses your Markdown sections and checks inline code spans, terminology, predicate-argument types, modifier witnesses, and sentence transitions. When a check fails, `STRICT` emits diagnostics and concrete rewrite patches:
-
-```text
-$ cabal run strict -- check --repo examples/mock_repo examples/ai_slop_spec.md
+```console
+$ strict check --repo examples/mock_repo examples/ai_slop_spec.md
 
 examples/ai_slop_spec.md:16:1: error[E401: vacuous-conditional] Vacuous precondition-failure conditional (\Delta I = 0 bits over lexical presupposition)
   |- Rule: T-StalnakerInf (Non-Zero Presuppositional Gain)  [Stalnaker (1978) Informativeness & Fault Subsumption (T-StalnakerInf)]
@@ -99,22 +97,82 @@ $$\Gamma ; \Delta \vdash e : C[\rho, \kappa] \;\mathbf{!}\; (\mathcal{O}, \mathc
 
 ---
 
+## Installation
+
+```bash
+# Install with mise
+mise use -g github:Somme4096/STRICT
+
+# or
+
+# Install prebuilt binary (Linux x86_64 or macOS arm64)
+curl -fsSL https://github.com/Somme4096/STRICT/releases/latest/download/strict-v0.1.0-x86_64-unknown-linux-gnu.tar.gz \
+  | tar -xz -C ~/.local/bin strict
+
+# or
+
+# Build and install from source with Cabal (GHC >= 9.10)
+cabal update
+cabal install exe:strict --enable-optimization=2
+```
+
 ## Usage
 
 ```bash
-# Build library, CLI executable, and run formal verification suite
-cabal build all
-cabal test
+# Create strict.toml and check Markdown files against the repository signature
+strict init
+strict check --repo . README.md docs/
 
-# Lint documentation against a repository's closed-world symbol table \Gamma
-cabal run strict -- check --repo examples/mock_repo examples/ai_slop_spec.md
+# Emit single-line diagnostics without tooltips or source-snippet location marks
+strict check --format compact docs/
 
-# Verify clean specification passes with 0 errors
-cabal run strict -- check --repo examples/mock_repo examples/clean_spec.md
+# Omit note and fix tooltips while keeping source spans, or disable ANSI color
+strict check --brief --no-color docs/
 
-# Run head-to-head algorithmic comparison & telemetry
+# Preview or apply safe deterministic AST rewrites
+strict check --fix-dry-run docs/
+strict check --fix docs/
+
+# Customize rule enforcement levels, profiles, and selectors
+strict check --profile strict --deny-warnings docs/
+strict check --select E3xx --forbid E305 --allow E502 docs/
+
+# Emit structured JSON, SARIF 2.1.0, or GitHub Actions annotations, or read stdin
+strict check --format json docs/
+strict check --format sarif docs/ > strict.sarif
+strict check --format github docs/
+cat spec.md | strict check --repo . --stdin --stdin-filename spec.md
+
+# Inspect the rule catalog, formal literature explanations, and harvested symbols
+strict rules
+strict explain E305
+strict harvest --repo .
+```
+
+## Development
+
+```bash
+# Install toolchain (ghcup, hk, hlint, fourmolu, cabal-gild) and git hooks
+mise install
+mise run install-hooks
+
+# Build library, CLI executable, and test suite
+mise run build
+
+# Run HLint and the formal verification suite via hk
+hk check --all
+
+# Compare competing parsers, discourse trackers, and section metrics
 cabal run strict -- compare --repo examples/mock_repo examples/ai_slop_spec.md
 
-# Inspect CCG supertags, SemSig LFs, Centering/QUD traces, and Entity Grids
+# Dump CCG supertags, SemSig logical forms, Centering/QUD traces, and Entity Grids
 cabal run strict -- dump-types --repo examples/mock_repo examples/ai_slop_spec.md
 ```
+
+## References
+
+See [`bibliography.bib`](bibliography.bib).
+
+## License
+
+MIT
