@@ -1,5 +1,4 @@
-# Project-wide HLint rules enforcing STRICT formalization invariants,
-# prohibiting silent-fallback helpers and partial or crash-escape functions.
+# Project-wide HLint rules
 
 - functions:
   - { name: Prelude.undefined, within: [], message: "'Prelude.undefined' is banned. Declare unhappy paths as ADTs." }
