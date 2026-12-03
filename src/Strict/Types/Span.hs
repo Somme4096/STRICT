@@ -1,16 +1,27 @@
+{-# LANGUAGE NamedFieldPuns #-}
+
 -- | Source coordinates, half-open character spans, banded diagnostic taxonomy,
 -- formal typing judgments, and AST-guided rewrite patches.
 module Strict.Types.Span
   ( Pos (..)
+  , SpanError (..)
+  , renderSpanError
+  , mkPos
   , Span (..)
+  , mkSpan
   , mergeSpan
+  , mergeSpanChecked
   , dummySpan
+  , SourceLocation (..)
   , Located (..)
   , Severity (..)
   , Pillar (..)
   , pillarName
   , RuleStability (..)
   , stabilityName
+  , LintBand (..)
+  , lintBandOf
+  , renderLintBand
   , LintCode (..)
   , allLintCodes
   , lintCodeTag
@@ -21,12 +32,19 @@ module Strict.Types.Span
   , lintDefaultSeverity
   , lintStability
   , lintCitation
+  , LintSelectorError (..)
+  , renderLintSelectorError
   , parseLintSelector
   , PatchApplicability (..)
   , EditPatch (..)
   , Diagnostic (..)
   ) where
 
+import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.List.NonEmpty as NE
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 
@@ -38,6 +56,51 @@ data Pos = Pos
   }
   deriving stock (Eq, Ord, Show)
 
+-- | Validation errors raised when constructing or merging source coordinates.
+data SpanError
+  = InvalidPosCoords !Int !Int !Int
+  | InvertedSpan !Pos !Pos
+  | CrossFileSpanMerge !FilePath !FilePath
+  deriving stock (Eq, Show)
+
+-- | Render a 'SpanError' into human-readable text.
+renderSpanError :: SpanError -> Text
+renderSpanError = \case
+  InvalidPosCoords ln col off ->
+    "Invalid source position coordinates (line="
+      <> T.pack (show ln)
+      <> ", col="
+      <> T.pack (show col)
+      <> ", offset="
+      <> T.pack (show off)
+      <> "; expected line >= 1, col >= 1, offset >= 0)"
+  InvertedSpan startPos endPos ->
+    "Inverted source span: start "
+      <> renderPos startPos
+      <> " is after end "
+      <> renderPos endPos
+  CrossFileSpanMerge f1 f2 ->
+    "Cannot merge spans from different files: \""
+      <> T.pack f1
+      <> "\" vs \""
+      <> T.pack f2
+      <> "\""
+  where
+    renderPos Pos { posLine, posCol, posOffset } =
+      T.pack (show posLine)
+        <> ":"
+        <> T.pack (show posCol)
+        <> "@"
+        <> T.pack (show posOffset)
+
+-- | Construct a validated 1-indexed 'Pos' with non-negative character offset.
+mkPos :: Int -> Int -> Int -> Either SpanError Pos
+mkPos ln col off
+  | ln >= 1 && col >= 1 && off >= 0 =
+      Right Pos { posLine = ln, posCol = col, posOffset = off }
+  | otherwise =
+      Left (InvalidPosCoords ln col off)
+
 -- | Contiguous half-open source span within a document.
 data Span = Span
   { spanFile  :: !FilePath
@@ -46,15 +109,38 @@ data Span = Span
   }
   deriving stock (Eq, Ord, Show)
 
+-- | Construct a validated 'Span' requiring @start <= end@.
+mkSpan :: FilePath -> Pos -> Pos -> Either SpanError Span
+mkSpan fp start end
+  | start <= end =
+      Right Span { spanFile = fp, spanStart = start, spanEnd = end }
+  | otherwise =
+      Left (InvertedSpan start end)
+
 dummySpan :: FilePath -> Span
 dummySpan fp = Span fp (Pos 1 1 0) (Pos 1 1 0)
 
+-- | Merge two spans known to originate from the same document.
 mergeSpan :: Span -> Span -> Span
 mergeSpan s1 s2 = Span
   { spanFile  = spanFile s1
   , spanStart = min (spanStart s1) (spanStart s2)
   , spanEnd   = max (spanEnd s1) (spanEnd s2)
   }
+
+-- | Merge two spans after verifying that both belong to the same 'spanFile'.
+mergeSpanChecked :: Span -> Span -> Either SpanError Span
+mergeSpanChecked s1 s2
+  | spanFile s1 /= spanFile s2 =
+      Left (CrossFileSpanMerge (spanFile s1) (spanFile s2))
+  | otherwise =
+      Right (mergeSpan s1 s2)
+
+-- | Either a concrete source span or a synthetic file-level location.
+data SourceLocation
+  = ConcreteSpan !Span
+  | SyntheticLocation !FilePath
+  deriving stock (Eq, Ord, Show)
 
 data Located a = Located
   { locSpan :: !Span
@@ -185,29 +271,53 @@ lintCodeSlug = \case
   E502_SiblingImbalance       -> "sibling-imbalance"
   E503_PropositionalDilution  -> "propositional-dilution"
 
+-- | Architectural immutability band of a 'LintCode'.
+data LintBand
+  = BandE0
+  | BandE1
+  | BandE2
+  | BandE3
+  | BandE4
+  | BandE5
+  deriving stock (Eq, Ord, Enum, Bounded, Show)
+
+-- | Classify a 'LintCode' into its architectural 'LintBand'.
+lintBandOf :: LintCode -> LintBand
+lintBandOf = \case
+  E000_EmptySignature          -> BandE0
+  E101_QuotationalAbuse        -> BandE1
+  E102_StructuralAmbiguity     -> BandE1
+  E103_CodeSwitchingSaturation -> BandE1
+  E201_UnboundMetaphor         -> BandE2
+  E202_AliasCollision          -> BandE2
+  E203_DanglingAnaphor         -> BandE2
+  E204_BroadDemonstrative      -> BandE2
+  E301_SelectionalClash        -> BandE3
+  E302_AnthropomorphicAnimacy  -> BandE3
+  E303_UnwitnessedEvaluative   -> BandE3
+  E304_UnmeasuredGradable      -> BandE3
+  E401_VacuousConditional      -> BandE4
+  E402_PleonasticPredication   -> BandE4
+  E403_ParatacticAntithesis    -> BandE4
+  E404_UnlicensedNegation      -> BandE4
+  E405_RoughShift              -> BandE4
+  E406_EntityGridIncoherence   -> BandE4
+  E501_SiblingOverlap          -> BandE5
+  E502_SiblingImbalance        -> BandE5
+  E503_PropositionalDilution   -> BandE5
+
+-- | Render a 'LintBand' as its canonical @Exx@ band label.
+renderLintBand :: LintBand -> Text
+renderLintBand = \case
+  BandE0 -> "E0xx"
+  BandE1 -> "E1xx"
+  BandE2 -> "E2xx"
+  BandE3 -> "E3xx"
+  BandE4 -> "E4xx"
+  BandE5 -> "E5xx"
+
 lintBand :: LintCode -> Text
-lintBand = \case
-  E000_EmptySignature         -> "E0xx"
-  E101_QuotationalAbuse       -> "E1xx"
-  E102_StructuralAmbiguity    -> "E1xx"
-  E103_CodeSwitchingSaturation-> "E1xx"
-  E201_UnboundMetaphor        -> "E2xx"
-  E202_AliasCollision         -> "E2xx"
-  E203_DanglingAnaphor        -> "E2xx"
-  E204_BroadDemonstrative     -> "E2xx"
-  E301_SelectionalClash       -> "E3xx"
-  E302_AnthropomorphicAnimacy -> "E3xx"
-  E303_UnwitnessedEvaluative  -> "E3xx"
-  E304_UnmeasuredGradable     -> "E3xx"
-  E401_VacuousConditional     -> "E4xx"
-  E402_PleonasticPredication  -> "E4xx"
-  E403_ParatacticAntithesis   -> "E4xx"
-  E404_UnlicensedNegation     -> "E4xx"
-  E405_RoughShift             -> "E4xx"
-  E406_EntityGridIncoherence  -> "E4xx"
-  E501_SiblingOverlap         -> "E5xx"
-  E502_SiblingImbalance       -> "E5xx"
-  E503_PropositionalDilution  -> "E5xx"
+lintBand = renderLintBand . lintBandOf
 
 lintPillar :: LintCode -> Pillar
 lintPillar = \case
@@ -330,60 +440,92 @@ lintCitation = \case
   E502_SiblingImbalance       -> "Swales (1990); Genette (1997)"
   E503_PropositionalDilution  -> "Grice (1975); Parsons (1990)"
 
+-- | Failures produced when resolving a user-supplied rule selector.
+data LintSelectorError
+  = EmptyRuleSelector
+  | UnknownRuleSelector !Text
+  deriving stock (Eq, Show)
+
+-- | Render a 'LintSelectorError' into human-readable text.
+renderLintSelectorError :: LintSelectorError -> Text
+renderLintSelectorError = \case
+  EmptyRuleSelector       -> "Empty rule selector"
+  UnknownRuleSelector raw -> "Unknown rule selector: \"" <> raw <> "\""
+
+-- | Lookup table mapping normalized group selector aliases to non-empty rule sets.
+groupSelectorMap :: Map Text (NonEmpty LintCode)
+groupSelectorMap = Map.fromList (mapMaybe resolveEntry rawGroupEntries)
+  where
+    resolveEntry (alias, rawCodes) = case NE.nonEmpty rawCodes of
+      Nothing    -> Nothing
+      Just codes -> Just (alias, codes)
+
+    byPillar p = [c | c <- allLintCodes, lintPillar c == p]
+    byStability s = [c | c <- allLintCodes, lintStability c == s]
+
+    rawGroupEntries :: [(Text, [LintCode])]
+    rawGroupEntries =
+      [ ("all", allLintCodes)
+      , ("*", allLintCodes)
+      , ("e0xx", byPillar PillarEnvironment)
+      , ("e0*", byPillar PillarEnvironment)
+      , ("e0", byPillar PillarEnvironment)
+      , ("environment", byPillar PillarEnvironment)
+      , ("env", byPillar PillarEnvironment)
+      , ("e1xx", byPillar PillarSyntax)
+      , ("e1*", byPillar PillarSyntax)
+      , ("e1", byPillar PillarSyntax)
+      , ("syntax", byPillar PillarSyntax)
+      , ("e2xx", byPillar PillarTerminology)
+      , ("e2*", byPillar PillarTerminology)
+      , ("e2", byPillar PillarTerminology)
+      , ("terminology", byPillar PillarTerminology)
+      , ("e3xx", byPillar PillarCollocation)
+      , ("e3*", byPillar PillarCollocation)
+      , ("e3", byPillar PillarCollocation)
+      , ("collocation", byPillar PillarCollocation)
+      , ("semantics", byPillar PillarCollocation)
+      , ("e4xx", byPillar PillarRelational)
+      , ("e4*", byPillar PillarRelational)
+      , ("e4", byPillar PillarRelational)
+      , ("relational", byPillar PillarRelational)
+      , ("discourse", byPillar PillarRelational)
+      , ("pragmatics", byPillar PillarRelational)
+      , ("e5xx", byPillar PillarStructure)
+      , ("e5*", byPillar PillarStructure)
+      , ("e5", byPillar PillarStructure)
+      , ("structure", byPillar PillarStructure)
+      , ("core", byStability StabilityCore)
+      , ("standard", byStability StabilityStandard)
+      , ("heuristic", byStability StabilityHeuristic)
+      ]
+
 -- | Resolve a rule code (`E201`), slug (`unbound-metaphor`), band (`E2xx`,
 -- `E2*`, `E2`), pillar (`terminology`, `collocation`, ...), stability group
 -- (`core`, `standard`, `heuristic`), or `"all"`/`"*"` into matching 'LintCode's.
-parseLintSelector :: Text -> Either Text [LintCode]
+parseLintSelector :: Text -> Either LintSelectorError (NonEmpty LintCode)
 parseLintSelector raw =
-  let q = T.toCaseFold (T.strip raw)
+  let stripped = T.strip raw
+      q = T.toCaseFold stripped
   in if T.null q
-       then Left "Empty rule selector"
+       then Left EmptyRuleSelector
        else case lookupExactCodeOrSlug q of
-         Just c  -> Right [c]
+         Just c  -> Right (c :| [])
          Nothing -> case lookupGroupSelector q of
            Just cs -> Right cs
-           Nothing -> Left ("Unknown rule selector: \"" <> T.strip raw <> "\"")
+           Nothing -> Left (UnknownRuleSelector stripped)
   where
     lookupExactCodeOrSlug q =
-      case [ c | c <- allLintCodes, T.toCaseFold (lintCodeTag c) == q || T.toCaseFold (lintCodeSlug c) == q ] of
-        (c : _) -> Just c
-        []      -> Nothing
+      listToMaybe
+        [ c
+        | c <- allLintCodes
+        , T.toCaseFold (lintCodeTag c) == q || T.toCaseFold (lintCodeSlug c) == q
+        ]
 
-    lookupGroupSelector = \case
-      "all"         -> Just allLintCodes
-      "*"           -> Just allLintCodes
-      "e0xx"        -> Just [c | c <- allLintCodes, lintPillar c == PillarEnvironment]
-      "e0*"         -> Just [c | c <- allLintCodes, lintPillar c == PillarEnvironment]
-      "e0"          -> Just [c | c <- allLintCodes, lintPillar c == PillarEnvironment]
-      "environment" -> Just [c | c <- allLintCodes, lintPillar c == PillarEnvironment]
-      "env"         -> Just [c | c <- allLintCodes, lintPillar c == PillarEnvironment]
-      "e1xx"        -> Just [c | c <- allLintCodes, lintPillar c == PillarSyntax]
-      "e1*"         -> Just [c | c <- allLintCodes, lintPillar c == PillarSyntax]
-      "e1"          -> Just [c | c <- allLintCodes, lintPillar c == PillarSyntax]
-      "syntax"      -> Just [c | c <- allLintCodes, lintPillar c == PillarSyntax]
-      "e2xx"        -> Just [c | c <- allLintCodes, lintPillar c == PillarTerminology]
-      "e2*"         -> Just [c | c <- allLintCodes, lintPillar c == PillarTerminology]
-      "e2"          -> Just [c | c <- allLintCodes, lintPillar c == PillarTerminology]
-      "terminology" -> Just [c | c <- allLintCodes, lintPillar c == PillarTerminology]
-      "e3xx"        -> Just [c | c <- allLintCodes, lintPillar c == PillarCollocation]
-      "e3*"         -> Just [c | c <- allLintCodes, lintPillar c == PillarCollocation]
-      "e3"          -> Just [c | c <- allLintCodes, lintPillar c == PillarCollocation]
-      "collocation" -> Just [c | c <- allLintCodes, lintPillar c == PillarCollocation]
-      "semantics"   -> Just [c | c <- allLintCodes, lintPillar c == PillarCollocation]
-      "e4xx"        -> Just [c | c <- allLintCodes, lintPillar c == PillarRelational]
-      "e4*"         -> Just [c | c <- allLintCodes, lintPillar c == PillarRelational]
-      "e4"          -> Just [c | c <- allLintCodes, lintPillar c == PillarRelational]
-      "relational"  -> Just [c | c <- allLintCodes, lintPillar c == PillarRelational]
-      "discourse"   -> Just [c | c <- allLintCodes, lintPillar c == PillarRelational]
-      "pragmatics"  -> Just [c | c <- allLintCodes, lintPillar c == PillarRelational]
-      "e5xx"        -> Just [c | c <- allLintCodes, lintPillar c == PillarStructure]
-      "e5*"         -> Just [c | c <- allLintCodes, lintPillar c == PillarStructure]
-      "e5"          -> Just [c | c <- allLintCodes, lintPillar c == PillarStructure]
-      "structure"   -> Just [c | c <- allLintCodes, lintPillar c == PillarStructure]
-      "core"        -> Just [c | c <- allLintCodes, lintStability c == StabilityCore]
-      "standard"    -> Just [c | c <- allLintCodes, lintStability c == StabilityStandard]
-      "heuristic"   -> Just [c | c <- allLintCodes, lintStability c == StabilityHeuristic]
-      _             -> Nothing
+    lookupGroupSelector q =
+      case Map.lookup q groupSelectorMap of
+        Just cs -> Just cs
+        Nothing -> Nothing
 
 -- | Whether a rewrite patch can be applied mechanically without human slot-filling.
 data PatchApplicability

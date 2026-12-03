@@ -29,19 +29,29 @@ source-repository head
   type:     git
   location: https://github.com/Somme4096/STRICT.git
 
+flag werror
+  description: Treat GHC warnings as errors during development and CI.
+  manual:      True
+  default:     False
+
 common warnings
   ghc-options:
     -Wall
+    -Wincomplete-patterns
     -Wcompat
     -Wincomplete-uni-patterns
     -Wincomplete-record-updates
     -Wredundant-constraints
+    -Wpartial-fields
+    -Wx-partial
+  if flag(werror)
+    ghc-options: -Werror
   default-language: GHC2021
   default-extensions:
     OverloadedStrings
     DerivingStrategies
     LambdaCase
-    RecordWildCards
+    NamedFieldPuns
 
 library
   import:           warnings
@@ -68,6 +78,7 @@ library
     Strict.Diagnostics.Render
     Strict.Diagnostics.Explain
     Strict.Diagnostics.Fix
+    Strict.CLI
   build-depends:
     base                  >= 4.18 && < 5,
     array                 >= 0.5  && < 0.6,

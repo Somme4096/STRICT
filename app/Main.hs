@@ -1,535 +1,589 @@
+{-# LANGUAGE NamedFieldPuns #-}
+
+-- | Thin I/O entry point for the @strict@ executable.
 module Main (main) where
 
-import Control.Monad (forM, forM_, unless, when)
+import Control.Exception (IOException, displayException, try)
+import Control.Monad (unless, when)
 import qualified Data.ByteString as BS
 import Data.List (sortOn)
+import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
-import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
-import Data.Text.Encoding.Error (lenientDecode)
 import qualified Data.Text.IO as TIO
 import Data.Time.Clock (UTCTime, diffUTCTime, getCurrentTime)
-import Data.Version (showVersion)
 import Paths_strict (version)
+import Strict.CLI
 import Strict.Config
-import Strict.Diagnostics.Explain
+  ( DiscoveryError
+  , StrictConfig (..)
+  , discoverTargetFiles
+  , renderDiscoveryError
+  , scaffoldStrictToml
+  )
+import Strict.Diagnostics.Explain (renderRuleExplanation, renderRulesTable)
 import Strict.Diagnostics.Fix
+  ( FixResult (..)
+  , applySafeFixes
+  , frAppliedCount
+  , frSkippedCount
+  , renderFixDiff
+  )
 import Strict.Diagnostics.Render
+  ( OutputFormat (..)
+  , RenderOptions (..)
+  , SeverityCounts (..)
+  , countSeverities
+  , renderDiagnostics
+  , renderReportsJson
+  , renderReportsSarif
+  )
 import Strict.Env.Harvester
-import Strict.Env.SymbolTable
+  ( HarvesterError
+  , ProjectContext (..)
+  , discoverProjectContext
+  , harvestRepositoryChecked
+  , renderHarvesterError
+  )
+import Strict.Env.SymbolTable (SymbolEntry (..), SymbolTable (..))
 import Strict.Pipeline
-import Strict.Semantics.Sort (unSymbolId)
-import Strict.Types.Span
+  ( FileReport (..)
+  , PipelineConfig (..)
+  , analyzeDocument
+  , compareAlgorithmsOnDoc
+  , renderComparisonReport
+  , renderTypeDump
+  )
+import Strict.Semantics.Sort (ontoSortName, unSymbolId)
+import Strict.Types.Span (LintSelectorError, renderLintSelectorError)
 import System.Directory (doesFileExist)
 import System.Environment (getArgs)
 import System.Exit (ExitCode (..), exitSuccess, exitWith)
 import System.FilePath ((</>))
 import System.IO (hSetEncoding, stderr, stdout, utf8)
 
-data Command
-  = CmdCheck
-  | CmdCompare
-  | CmdDumpTypes
-  | CmdHarvest
-  | CmdRules
-  | CmdExplain
-  | CmdInit
+-- | Structured top-level application failures mapped to deterministic exit codes.
+data AppError
+  = AppCliError !CliParseError
+  | AppHarvesterError !HarvesterError
+  | AppDiscoveryError !DiscoveryError
+  | AppSelectorError !LintSelectorError
+  | AppExplainError !LintSelectorError
+  | AppIoError !FilePath !Text
+  | AppEmptySignature !FilePath
+  | AppInitExists !FilePath
+  | AppUsageError !Text
   deriving stock (Eq, Show)
 
-data CLIArgs = CLIArgs
-  { cliCmd                    :: !Command
-  , cliFiles                  :: ![FilePath]
-  , cliExplainQuery           :: !(Maybe Text)
-  , cliRepoDir                :: !(Maybe FilePath)
-  , cliConfigPath             :: !(Maybe FilePath)
-  , cliParser                 :: !ParserChoice
-  , cliDiscourse              :: !DiscourseChoice
-  , cliStructure              :: !StructureChoice
-  , cliRender                 :: !RenderOptions
-  , cliShowTiming             :: !Bool
-  , cliQuiet                  :: !Bool
-  , cliStdin                  :: !Bool
-  , cliStdinName              :: !FilePath
-  , cliFix                    :: !Bool
-  , cliFixDryRun              :: !Bool
-  , cliForce                  :: !Bool
-  , cliNoIgnore               :: !Bool
-  , cliReportUnusedDirectives :: !Bool
-  , cliRuleOverrides          :: ![LintLevelOverride]
-  , cliSelectSelectors        :: ![Text]
-  , cliProfileOverride        :: !(Maybe RuleProfile)
-  , cliDenyWarnings           :: !Bool
-  , cliIncludeGlobs           :: ![Text]
-  , cliExcludeGlobs           :: ![Text]
+-- | Map an 'AppError' to the executable's process exit code.
+appErrorExitCode :: AppError -> ExitCode
+appErrorExitCode = \case
+  AppCliError {}       -> ExitFailure 2
+  AppHarvesterError {} -> ExitFailure 2
+  AppDiscoveryError {} -> ExitFailure 2
+  AppSelectorError {}  -> ExitFailure 2
+  AppExplainError {}   -> ExitFailure 2
+  AppIoError {}        -> ExitFailure 2
+  AppEmptySignature {} -> ExitFailure 1
+  AppInitExists {}     -> ExitFailure 2
+  AppUsageError {}     -> ExitFailure 2
+
+-- | Render an 'AppError' into human-readable stderr diagnostic text.
+renderAppError :: AppError -> Text
+renderAppError = \case
+  AppCliError cliErr ->
+    renderCliParseError cliErr
+  AppHarvesterError harvErr ->
+    renderHarvesterError harvErr
+  AppDiscoveryError discErr ->
+    renderDiscoveryError discErr
+  AppSelectorError selErr ->
+    renderLintSelectorError selErr
+  AppExplainError selErr ->
+    renderLintSelectorError selErr
+  AppIoError fp msg ->
+    "I/O error on `" <> T.pack fp <> "`: " <> msg
+  AppEmptySignature target ->
+    "error[E000]: Empty exogenous signature \\Gamma_ext in '"
+      <> T.pack target
+      <> "' (no source declarations, build manifest, or strict.toml found)."
+  AppInitExists outFile ->
+    "`" <> T.pack outFile <> "` already exists (pass `--force` to overwrite)."
+  AppUsageError msg ->
+    msg
+
+data FileOutcome = FileOutcome
+  { foText   :: !Text
+  , foReport :: !FileReport
   }
   deriving stock (Eq, Show)
-
-defaultCLI :: CLIArgs
-defaultCLI = CLIArgs
-  { cliCmd                    = CmdCheck
-  , cliFiles                  = []
-  , cliExplainQuery           = Nothing
-  , cliRepoDir                = Nothing
-  , cliConfigPath             = Nothing
-  , cliParser                 = UseChartNF
-  , cliDiscourse              = UseHybridDiscourse
-  , cliStructure              = UseHybridStructure
-  , cliRender                 = defaultRenderOptions
-  , cliShowTiming             = True
-  , cliQuiet                  = False
-  , cliStdin                  = False
-  , cliStdinName              = "<stdin>.md"
-  , cliFix                    = False
-  , cliFixDryRun              = False
-  , cliForce                  = False
-  , cliNoIgnore               = False
-  , cliReportUnusedDirectives = False
-  , cliRuleOverrides          = []
-  , cliSelectSelectors        = []
-  , cliProfileOverride        = Nothing
-  , cliDenyWarnings           = False
-  , cliIncludeGlobs           = []
-  , cliExcludeGlobs           = []
-  }
 
 toolVersionText :: Text
-toolVersionText = T.pack (showVersion version)
+toolVersionText = formatToolVersion version
 
 main :: IO ()
 main = do
   hSetEncoding stdout utf8
   hSetEncoding stderr utf8
   rawArgs <- getArgs
-  case parseArgs defaultCLI rawArgs of
-    Left (exitCode, msg) -> do
-      if exitCode == ExitSuccess
-        then TIO.putStrLn msg
-        else TIO.hPutStrLn stderr msg
-      exitWith exitCode
-    Right cli@CLIArgs {..} -> do
-      t0 <- getCurrentTime
-      case cliCmd of
-        CmdExplain -> do
-          let q = fromMaybe "" (cliExplainQuery `orElse` listToMaybeText cliFiles)
-          if T.null (T.strip q)
-            then dieUsage "Usage: strict explain <CODE|SLUG|BAND>"
-            else case renderRuleExplanation q of
-              Left err  -> dieUsage err
-              Right out -> TIO.putStr out >> exitSuccess
-
-        CmdRules -> do
-          ctxRes <- discoverProjectContext cliRepoDir cliConfigPath "."
-          cfg <- case ctxRes of
-            Left err          -> dieUsage err
-            Right (_, c, _)   -> pure c
-          merged <- either dieUsage pure (mergeCliConfig cli cfg)
-          TIO.putStr (renderRulesTable (scRules merged))
-          exitSuccess
-
-        CmdInit -> do
-          let targetDir = fromMaybe "." cliRepoDir
-              outFile   = targetDir </> "strict.toml"
-          exists <- doesFileExist outFile
-          when (exists && not cliForce) $
-            dieUsage ("`" <> T.pack outFile <> "` already exists (pass `--force` to overwrite).")
-          tbl <- harvestRepository targetDir
-          let entries = sortOn symId (Map.elems (stByExact tbl))
-              pairs   =
-                [ (unSymbolId (symId e), T.pack (show (symSort e)))
-                | e <- entries
-                ]
-              tomlTxt = scaffoldStrictToml pairs
-          BS.writeFile outFile (TE.encodeUtf8 tomlTxt)
-          TIO.putStrLn ("Created `" <> T.pack outFile <> "` seeded with " <> T.pack (show (length pairs)) <> " discovered symbols.")
-          exitSuccess
-
-        CmdHarvest -> do
-          let target = fromMaybe "." cliRepoDir
-          ctxRes <- discoverProjectContext (Just target) cliConfigPath target
-          (_, cfg, tbl) <- either dieUsage pure ctxRes
-          let entries = sortOn symId (Map.elems (stByExact tbl))
-          if null entries
-            then do
-              TIO.hPutStrLn stderr $
-                "error[E000]: Empty exogenous signature \\Gamma_ext in '" <> T.pack target
-                <> "' (no source declarations, build manifest, or strict.toml found)."
-              exitWith (ExitFailure 1)
-            else case roFormat cliRender of
-              FmtJson -> do
-                TIO.putStrLn (renderHarvestJson cfg entries)
-                exitSuccess
-              _ -> do
-                TIO.putStrLn $
-                  "Harvested " <> T.pack (show (length entries)) <> " symbols into \\Gamma_ext:"
-                mapM_ (\e -> TIO.putStrLn $
-                  "  " <> unSymbolId (symId e) <> " :: " <> T.pack (show (symSort e))
-                  <> "  (" <> T.pack (show (symOrigin e)) <> ")") entries
-                exitSuccess
-
-        CmdDumpTypes -> do
-          requireFilesOrStdin False cliFiles
-          mapM_ (\fp -> do
-            ctxRes <- discoverProjectContext cliRepoDir cliConfigPath fp
-            (_, _, symTbl) <- either dieUsage pure ctxRes
-            doc <- readUtf8 fp
-            TIO.putStrLn (renderTypeDump symTbl fp doc)) cliFiles
-          exitSuccess
-
-        CmdCompare -> do
-          requireFilesOrStdin False cliFiles
-          forM_ cliFiles $ \fp -> do
-            ctxRes <- discoverProjectContext cliRepoDir cliConfigPath fp
-            (_, _, symTbl) <- either dieUsage pure ctxRes
-            when (Map.null (stByExact symTbl)) $ do
-              TIO.hPutStrLn stderr $
-                "error[E000]: Cannot compare '" <> T.pack fp
-                <> "' under empty exogenous signature \\Gamma_ext = \\emptyset."
-              exitWith (ExitFailure 1)
-            doc <- readUtf8 fp
-            let cmp = compareAlgorithmsOnDoc symTbl fp doc
-            TIO.putStrLn (renderComparisonReport fp cmp)
-          t1 <- getCurrentTime
-          when (cliShowTiming && not cliQuiet) $
-            putStrLn $ "Completed comparative evaluation in " <> show (diffUTCTime t1 t0)
-          exitSuccess
-
-        CmdCheck -> do
-          if cliStdin
-            then runStdinCheck cli t0
-            else runFileCheck cli t0
-
-runStdinCheck :: CLIArgs -> UTCTime -> IO ()
-runStdinCheck cli@CLIArgs {..} _t0 = do
-  doc0 <- TE.decodeUtf8With lenientDecode <$> BS.getContents
-  ctxRes <- discoverProjectContext cliRepoDir cliConfigPath cliStdinName
-  (_, baseCfg, tbl) <- either dieUsage pure ctxRes
-  cfg <- either dieUsage pure (mergeCliConfig cli baseCfg)
-  let pipeCfg = makePipelineConfig cli cfg
-      rep0    = analyzeDocument pipeCfg tbl cliStdinName doc0
-  if cliFix || cliFixDryRun
-    then do
-      let fixRes = applySafeFixes doc0 (frDiagnostics rep0)
-      if cliFixDryRun
-        then do
-          let diffTxt = renderFixDiff cliStdinName doc0 (frFixedText fixRes)
-          unless (T.null diffTxt) (TIO.putStr diffTxt)
-        else TIO.putStr (frFixedText fixRes)
-      let repAfter = analyzeDocument pipeCfg tbl cliStdinName (frFixedText fixRes)
-          errs     = countErrors [repAfter]
-      exitWith (if errs > 0 then ExitFailure 1 else ExitSuccess)
-    else do
-      emitCheckOutputs cliRender toolVersionText [(cliStdinName, doc0, rep0)]
-      let errs = countErrors [rep0]
-      exitWith (if errs > 0 then ExitFailure 1 else ExitSuccess)
-
-runFileCheck :: CLIArgs -> UTCTime -> IO ()
-runFileCheck cli@CLIArgs {..} t0 = do
-  when (null cliFiles) $
-    dieUsage usageText
-  let probeTarget = case cliFiles of (x : _) -> x; [] -> "."
-  probeRes <- discoverProjectContext cliRepoDir cliConfigPath probeTarget
-  (_, probeCfg, _) <- either dieUsage pure probeRes
-  mergedProbeCfg <- either dieUsage pure (mergeCliConfig cli probeCfg)
-  targetRes <- discoverTargetFiles (scFiles mergedProbeCfg) cliNoIgnore cliFiles
-  targetFiles <- either dieUsage pure targetRes
-
-  if null targetFiles
-    then do
-      case roFormat cliRender of
-        FmtJson  -> TIO.putStr (renderReportsJson toolVersionText [])
-        FmtSarif -> TIO.putStr (renderReportsSarif toolVersionText [])
-        FmtText  -> unless cliQuiet (TIO.putStrLn "No matching Markdown files found.")
-        _        -> pure ()
+  case parseCliArgs rawArgs of
+    Left cliErr ->
+      exitWithError (AppCliError cliErr)
+    Right ActionHelp -> do
+      TIO.putStr usageText
       exitSuccess
-    else do
-      -- Cache repository harvest when --repo is explicitly provided
-      mExplicitCtx <- case cliRepoDir of
-        Just _ -> do
-          res <- discoverProjectContext cliRepoDir cliConfigPath probeTarget
-          Just <$> either dieUsage pure res
-        Nothing -> pure Nothing
+    Right ActionVersion -> do
+      TIO.putStrLn ("strict " <> toolVersionText)
+      exitSuccess
+    Right (ActionRun cli) -> do
+      t0 <- getCurrentTime
+      res <- runCliCommand cli t0
+      case res of
+        Left appErr    -> exitWithError appErr
+        Right exitCode -> exitWith exitCode
 
-      outcomes <- forM targetFiles $ \fp -> do
-        (_, baseCfg, symTbl) <- case mExplicitCtx of
-          Just ctx -> pure ctx
-          Nothing  -> do
-            res <- discoverProjectContext Nothing cliConfigPath fp
-            either dieUsage pure res
-        cfg <- either dieUsage pure (mergeCliConfig cli baseCfg)
-        let pipeCfg = makePipelineConfig cli cfg
-        doc0 <- readUtf8 fp
-        let rep0 = analyzeDocument pipeCfg symTbl fp doc0
-        if cliFix || cliFixDryRun
-          then do
-            let fixRes = applySafeFixes doc0 (frDiagnostics rep0)
-                doc1   = frFixedText fixRes
-            when (cliFix && not cliFixDryRun && frAppliedCount fixRes > 0) $
-              BS.writeFile fp (TE.encodeUtf8 doc1)
-            when cliFixDryRun $ do
-              let diffTxt = renderFixDiff fp doc0 doc1
-              unless (T.null diffTxt) (TIO.putStr diffTxt)
-            let repFinal =
-                  if cliFix && not cliFixDryRun && frAppliedCount fixRes > 0
-                    then analyzeDocument pipeCfg symTbl fp doc1
-                    else rep0
-            when (not cliQuiet && frAppliedCount fixRes > 0 && not cliFixDryRun) $
-              TIO.hPutStrLn stderr $
-                "fixed " <> T.pack fp <> ": applied " <> T.pack (show (frAppliedCount fixRes))
-                <> " safe rewrite(s), skipped " <> T.pack (show (frSkippedCount fixRes)) <> " manual diagnostic(s)"
-            pure (fp, doc1, repFinal)
-          else pure (fp, doc0, rep0)
+exitWithError :: AppError -> IO a
+exitWithError appErr = do
+  TIO.hPutStrLn stderr (renderAppError appErr)
+  exitWith (appErrorExitCode appErr)
 
-      let reports = [r | (_, _, r) <- outcomes]
-      unless cliFixDryRun $
-        emitCheckOutputs cliRender toolVersionText outcomes
+runCliCommand :: CLIArgs -> UTCTime -> IO (Either AppError ExitCode)
+runCliCommand cli t0 = case cliCmd cli of
+  CmdExplain -> case runExplain (cliInput cli) of
+    Left err -> pure (Left err)
+    Right out -> do
+      TIO.putStr out
+      pure (Right ExitSuccess)
 
-      t1 <- getCurrentTime
-      when (cliShowTiming && not cliQuiet && roFormat cliRender == FmtText && not cliFixDryRun) $
-        putStrLn $
-          "Checked " <> show (length reports) <> " file(s) against "
-          <> show (sum (map frSymbolCount reports)) <> " scoped symbols in "
-          <> show (diffUTCTime t1 t0) <> "."
+  CmdRules -> do
+    ctxRes <- discoverProjectContext (cliRepoDir cli) (cliConfigPath cli) "."
+    case ctxRes of
+      Left harvErr -> pure (Left (AppHarvesterError harvErr))
+      Right ProjectContext { pcConfig } ->
+        case mergeCliConfig cli pcConfig of
+          Left selErr -> pure (Left (AppSelectorError selErr))
+          Right merged -> do
+            TIO.putStr (renderRulesTable (scRules merged))
+            pure (Right ExitSuccess)
 
-      let totalErrors = countErrors reports
-      exitWith (if totalErrors > 0 then ExitFailure 1 else ExitSuccess)
+  CmdInit -> do
+    let targetDir = fromMaybe "." (cliRepoDir cli)
+        outFile   = targetDir </> "strict.toml"
+    exists <- doesFileExist outFile
+    if exists && not (cliForce cli)
+      then pure (Left (AppInitExists outFile))
+      else do
+        tblRes <- harvestRepositoryChecked targetDir
+        case tblRes of
+          Left harvErr -> pure (Left (AppHarvesterError harvErr))
+          Right tbl -> do
+            let entries = sortOn symId (Map.elems (stByExact tbl))
+                pairs   =
+                  [ (unSymbolId (symId e), ontoSortName (symSort e))
+                  | e <- entries
+                  ]
+                tomlTxt = scaffoldStrictToml pairs
+            writeRes <- writeUtf8Checked outFile tomlTxt
+            case writeRes of
+              Left err -> pure (Left err)
+              Right () -> do
+                TIO.putStrLn
+                  ( "Created `"
+                      <> T.pack outFile
+                      <> "` seeded with "
+                      <> T.pack (show (length pairs))
+                      <> " discovered symbols."
+                  )
+                pure (Right ExitSuccess)
 
-emitCheckOutputs :: RenderOptions -> Text -> [(FilePath, Text, FileReport)] -> IO ()
+  CmdHarvest -> do
+    let target = fromMaybe "." (cliRepoDir cli)
+    ctxRes <- discoverProjectContext (Just target) (cliConfigPath cli) target
+    case ctxRes of
+      Left harvErr -> pure (Left (AppHarvesterError harvErr))
+      Right ProjectContext { pcSymbols } -> do
+        let entries = sortOn symId (Map.elems (stByExact pcSymbols))
+        case entries of
+          [] -> pure (Left (AppEmptySignature target))
+          (firstEntry : restEntries) -> do
+            let nonEmptyEntries = firstEntry : restEntries
+            case roFormat (cliRender cli) of
+              FmtJson    -> TIO.putStr (renderHarvestJson nonEmptyEntries)
+              FmtText    -> TIO.putStr (renderHarvestText nonEmptyEntries)
+              FmtCompact -> TIO.putStr (renderHarvestText nonEmptyEntries)
+              FmtSarif   -> TIO.putStr (renderHarvestText nonEmptyEntries)
+              FmtGithub  -> TIO.putStr (renderHarvestText nonEmptyEntries)
+            pure (Right ExitSuccess)
+
+  CmdDumpTypes -> case requireFiles (cliInput cli) of
+    Left err -> pure (Left err)
+    Right (firstFile :| restFiles) -> do
+      res <- mapEitherM_ (dumpOneFile cli) (firstFile : restFiles)
+      pure (fmap (\() -> ExitSuccess) res)
+
+  CmdCompare -> case requireFiles (cliInput cli) of
+    Left err -> pure (Left err)
+    Right (firstFile :| restFiles) -> do
+      res <- mapEitherM_ (compareOneFile cli) (firstFile : restFiles)
+      case res of
+        Left err -> pure (Left err)
+        Right () -> do
+          t1 <- getCurrentTime
+          when (cliShowTiming cli && not (cliQuiet cli)) $
+            putStrLn $ "Completed comparative evaluation in " <> show (diffUTCTime t1 t0)
+          pure (Right ExitSuccess)
+
+  CmdCheck -> case cliInput cli of
+    InputStdin stdinName ->
+      runStdinCheck cli stdinName
+    InputFiles [] ->
+      pure (Left (AppUsageError usageText))
+    InputFiles (firstFile : restFiles) ->
+      runFileCheck cli (firstFile :| restFiles) t0
+
+runExplain :: InputMode -> Either AppError Text
+runExplain = \case
+  InputFiles rawArgs -> case rawArgs of
+    [] ->
+      Left (AppUsageError "Usage: strict explain <CODE|SLUG|BAND>")
+    (rawQuery : extraArgs) -> case extraArgs of
+      [] ->
+        let query = T.pack rawQuery
+        in if T.null (T.strip query)
+             then Left (AppUsageError "Usage: strict explain <CODE|SLUG|BAND>")
+             else mapLeft AppExplainError (renderRuleExplanation query)
+      (extraQ : restExtras) ->
+        let extras = T.unwords (map T.pack (extraQ : restExtras))
+        in Left
+             ( AppUsageError
+                 ( "Unexpected extra argument(s) for `explain`: "
+                     <> extras
+                     <> "\nUsage: strict explain <CODE|SLUG|BAND>"
+                 )
+             )
+  InputStdin stdinName ->
+    Left
+      ( AppUsageError
+          ( "`explain` does not accept `--stdin` ("
+              <> T.pack stdinName
+              <> ").\nUsage: strict explain <CODE|SLUG|BAND>"
+          )
+      )
+
+dumpOneFile :: CLIArgs -> FilePath -> IO (Either AppError ())
+dumpOneFile cli fp = do
+  ctxRes <- discoverProjectContext (cliRepoDir cli) (cliConfigPath cli) fp
+  case ctxRes of
+    Left harvErr -> pure (Left (AppHarvesterError harvErr))
+    Right ProjectContext { pcSymbols } -> do
+      docRes <- readUtf8Checked fp
+      case docRes of
+        Left err  -> pure (Left err)
+        Right doc -> do
+          TIO.putStrLn (renderTypeDump pcSymbols fp doc)
+          pure (Right ())
+
+compareOneFile :: CLIArgs -> FilePath -> IO (Either AppError ())
+compareOneFile cli fp = do
+  ctxRes <- discoverProjectContext (cliRepoDir cli) (cliConfigPath cli) fp
+  case ctxRes of
+    Left harvErr -> pure (Left (AppHarvesterError harvErr))
+    Right ProjectContext { pcSymbols } ->
+      if Map.null (stByExact pcSymbols)
+        then pure (Left (AppEmptySignature fp))
+        else do
+          docRes <- readUtf8Checked fp
+          case docRes of
+            Left err  -> pure (Left err)
+            Right doc -> do
+              let cmp = compareAlgorithmsOnDoc pcSymbols fp doc
+              TIO.putStrLn (renderComparisonReport fp cmp)
+              pure (Right ())
+
+runStdinCheck :: CLIArgs -> FilePath -> IO (Either AppError ExitCode)
+runStdinCheck cli stdinName = do
+  docRes <- readStdinChecked stdinName
+  case docRes of
+    Left err -> pure (Left err)
+    Right doc0 -> do
+      ctxRes <- discoverProjectContext (cliRepoDir cli) (cliConfigPath cli) stdinName
+      case ctxRes of
+        Left harvErr -> pure (Left (AppHarvesterError harvErr))
+        Right ProjectContext { pcConfig, pcSymbols } ->
+          case mergeCliConfig cli pcConfig of
+            Left selErr -> pure (Left (AppSelectorError selErr))
+            Right cfg -> do
+              let pipeCfg = makePipelineConfig cli cfg
+                  rep0    = analyzeDocument pipeCfg pcSymbols stdinName doc0
+              case cliFixMode cli of
+                NoFix -> do
+                  emitCheckOutputs (cliRender cli) toolVersionText [FileOutcome doc0 rep0]
+                  pure (Right (reportsExitCode [rep0]))
+                FixDryRun -> do
+                  let fixRes  = applySafeFixes doc0 (frDiagnostics rep0)
+                      diffTxt = renderFixDiff stdinName doc0 (frFixedText fixRes)
+                  unless (T.null diffTxt) (TIO.putStr diffTxt)
+                  pure (Right (reportsExitCode [rep0]))
+                FixInPlace -> do
+                  let fixRes = applySafeFixes doc0 (frDiagnostics rep0)
+                      doc1   = frFixedText fixRes
+                  TIO.putStr doc1
+                  let repFinal =
+                        if frAppliedCount fixRes > 0
+                          then analyzeDocument pipeCfg pcSymbols stdinName doc1
+                          else rep0
+                  pure (Right (reportsExitCode [repFinal]))
+
+runFileCheck :: CLIArgs -> NonEmpty FilePath -> UTCTime -> IO (Either AppError ExitCode)
+runFileCheck cli (firstFile :| restFiles) t0 = do
+  let inputPaths = firstFile : restFiles
+  probeRes <- discoverProjectContext (cliRepoDir cli) (cliConfigPath cli) firstFile
+  case probeRes of
+    Left harvErr -> pure (Left (AppHarvesterError harvErr))
+    Right probeCtx ->
+      case mergeCliConfig cli (pcConfig probeCtx) of
+        Left selErr -> pure (Left (AppSelectorError selErr))
+        Right mergedProbeCfg -> do
+          targetRes <- discoverTargetFiles (scFiles mergedProbeCfg) (cliNoIgnore cli) inputPaths
+          case targetRes of
+            Left discErr -> pure (Left (AppDiscoveryError discErr))
+            Right [] -> do
+              case roFormat (cliRender cli) of
+                FmtJson    -> TIO.putStr (renderReportsJson toolVersionText [])
+                FmtSarif   -> TIO.putStr (renderReportsSarif toolVersionText [])
+                FmtText    -> unless (cliQuiet cli) (TIO.putStrLn "No matching Markdown files found.")
+                FmtCompact -> pure ()
+                FmtGithub  -> pure ()
+              pure (Right ExitSuccess)
+            Right (tf1 : tfs) -> do
+              let targetFiles = tf1 : tfs
+                  resolveFileCtx fp = case cliRepoDir cli of
+                    Just {} -> pure (Right probeCtx)
+                    Nothing -> mapLeft AppHarvesterError <$> discoverProjectContext Nothing (cliConfigPath cli) fp
+              outcomesRes <- mapEitherM (checkOneFile cli resolveFileCtx) targetFiles
+              case outcomesRes of
+                Left err -> pure (Left err)
+                Right outcomes -> do
+                  let reports = map foReport outcomes
+                  case cliFixMode cli of
+                    NoFix      -> emitCheckOutputs (cliRender cli) toolVersionText outcomes
+                    FixInPlace -> emitCheckOutputs (cliRender cli) toolVersionText outcomes
+                    FixDryRun  -> pure ()
+                  t1 <- getCurrentTime
+                  let shouldPrintTiming =
+                        cliShowTiming cli
+                          && not (cliQuiet cli)
+                          && isTextFormat (roFormat (cliRender cli))
+                          && notDryRun (cliFixMode cli)
+                  when shouldPrintTiming $
+                    putStrLn $
+                      "Checked "
+                        <> show (length reports)
+                        <> " file(s) against "
+                        <> show (sum (map frSymbolCount reports))
+                        <> " scoped symbols in "
+                        <> show (diffUTCTime t1 t0)
+                        <> "."
+                  pure (Right (reportsExitCode reports))
+
+checkOneFile
+  :: CLIArgs
+  -> (FilePath -> IO (Either AppError ProjectContext))
+  -> FilePath
+  -> IO (Either AppError FileOutcome)
+checkOneFile cli resolveFileCtx fp = do
+  ctxRes <- resolveFileCtx fp
+  case ctxRes of
+    Left err -> pure (Left err)
+    Right ProjectContext { pcConfig, pcSymbols } ->
+      case mergeCliConfig cli pcConfig of
+        Left selErr -> pure (Left (AppSelectorError selErr))
+        Right cfg -> do
+          docRes <- readUtf8Checked fp
+          case docRes of
+            Left err -> pure (Left err)
+            Right doc0 -> do
+              let pipeCfg = makePipelineConfig cli cfg
+                  rep0    = analyzeDocument pipeCfg pcSymbols fp doc0
+              case cliFixMode cli of
+                NoFix ->
+                  pure (Right FileOutcome { foText = doc0, foReport = rep0 })
+                FixDryRun -> do
+                  let fixRes  = applySafeFixes doc0 (frDiagnostics rep0)
+                      diffTxt = renderFixDiff fp doc0 (frFixedText fixRes)
+                  unless (T.null diffTxt) (TIO.putStr diffTxt)
+                  pure (Right FileOutcome { foText = doc0, foReport = rep0 })
+                FixInPlace -> do
+                  let fixRes = applySafeFixes doc0 (frDiagnostics rep0)
+                      doc1   = frFixedText fixRes
+                  if frAppliedCount fixRes > 0
+                    then do
+                      writeRes <- writeUtf8Checked fp doc1
+                      case writeRes of
+                        Left err -> pure (Left err)
+                        Right () -> do
+                          unless (cliQuiet cli) $
+                            TIO.hPutStrLn stderr $
+                              "fixed "
+                                <> T.pack fp
+                                <> ": applied "
+                                <> T.pack (show (frAppliedCount fixRes))
+                                <> " safe rewrite(s), skipped "
+                                <> T.pack (show (frSkippedCount fixRes))
+                                <> " manual diagnostic(s)"
+                          let repFinal = analyzeDocument pipeCfg pcSymbols fp doc1
+                          pure (Right FileOutcome { foText = doc1, foReport = repFinal })
+                    else
+                      pure (Right FileOutcome { foText = doc0, foReport = rep0 })
+
+emitCheckOutputs :: RenderOptions -> Text -> [FileOutcome] -> IO ()
 emitCheckOutputs opts toolVer outcomes =
-  let reports = [r | (_, _, r) <- outcomes]
+  let reports = map foReport outcomes
   in case roFormat opts of
        FmtJson  -> TIO.putStr (renderReportsJson toolVer reports)
        FmtSarif -> TIO.putStr (renderReportsSarif toolVer reports)
        FmtText  ->
-         mapM_ (\(_, doc, rep) -> TIO.putStr (renderDiagnostics opts doc (frDiagnostics rep))) outcomes
+         mapM_
+           (\FileOutcome { foText, foReport } ->
+              TIO.putStr (renderDiagnostics opts foText (frDiagnostics foReport)))
+           outcomes
        FmtCompact ->
-         mapM_ (\(_, doc, rep) ->
-           let out = renderDiagnostics opts doc (frDiagnostics rep)
-           in unless (T.null out) (TIO.putStr out)) outcomes
+         mapM_
+           (\FileOutcome { foText, foReport } ->
+              let out = renderDiagnostics opts foText (frDiagnostics foReport)
+              in unless (T.null out) (TIO.putStr out))
+           outcomes
        FmtGithub ->
-         mapM_ (\(_, doc, rep) ->
-           let out = renderDiagnostics opts doc (frDiagnostics rep)
-           in unless (T.null out) (TIO.putStr out)) outcomes
+         mapM_
+           (\FileOutcome { foText, foReport } ->
+              let out = renderDiagnostics opts foText (frDiagnostics foReport)
+              in unless (T.null out) (TIO.putStr out))
+           outcomes
 
-countErrors :: [FileReport] -> Int
-countErrors reports =
-  length
-    [ d
-    | r <- reports
-    , d <- frDiagnostics r
-    , diagSeverity d == SevError
-    ]
+renderHarvestText :: [SymbolEntry] -> Text
+renderHarvestText entries =
+  T.unlines $
+    ("Harvested " <> T.pack (show (length entries)) <> " symbols into \\Gamma_ext:")
+      : [ "  "
+            <> unSymbolId (symId e)
+            <> " :: "
+            <> ontoSortName (symSort e)
+            <> "  ("
+            <> T.pack (show (symOrigin e))
+            <> ")"
+        | e <- entries
+        ]
+
+reportsExitCode :: [FileReport] -> ExitCode
+reportsExitCode reports =
+  let SeverityCounts { scErrors } = countSeverities (concatMap frDiagnostics reports)
+  in if scErrors > 0
+       then ExitFailure 1
+       else ExitSuccess
+
+isTextFormat :: OutputFormat -> Bool
+isTextFormat = \case
+  FmtText    -> True
+  FmtCompact -> False
+  FmtJson    -> False
+  FmtSarif   -> False
+  FmtGithub  -> False
+
+notDryRun :: FixMode -> Bool
+notDryRun = \case
+  NoFix      -> True
+  FixInPlace -> True
+  FixDryRun  -> False
 
 makePipelineConfig :: CLIArgs -> StrictConfig -> PipelineConfig
-makePipelineConfig CLIArgs {..} cfg = PipelineConfig
-  { pcParser                 = cliParser
-  , pcDiscourse              = cliDiscourse
-  , pcStructure              = cliStructure
-  , pcMeasureRawCKY          = False
-  , pcStrictConfig           = cfg
-  , pcReportUnusedDirectives = cliReportUnusedDirectives
-  }
+makePipelineConfig
+  CLIArgs
+    { cliParser
+    , cliDiscourse
+    , cliStructure
+    , cliReportUnusedDirectives
+    }
+  cfg =
+  PipelineConfig
+    { pcParser                 = cliParser
+    , pcDiscourse              = cliDiscourse
+    , pcStructure              = cliStructure
+    , pcMeasureRawCKY          = False
+    , pcStrictConfig           = cfg
+    , pcReportUnusedDirectives = cliReportUnusedDirectives
+    }
 
-mergeCliConfig :: CLIArgs -> StrictConfig -> Either Text StrictConfig
-mergeCliConfig CLIArgs {..} cfg0 = do
-  let rp0 = scRules cfg0
-      prof' = fromMaybe (rpProfile rp0) cliProfileOverride
-  sel' <- if null cliSelectSelectors
-            then Right (rpSelect rp0)
-            else do
-              codes <- concat <$> mapM parseLintSelector cliSelectSelectors
-              Right (Just (Set.fromList codes))
-  let rp1 = rp0
-        { rpProfile      = prof'
-        , rpSelect       = sel'
-        , rpDenyWarnings = rpDenyWarnings rp0 || cliDenyWarnings
-        }
-  rpFinal <- mergeRuleCLI cliRuleOverrides rp1
-  let fp0 = scFiles cfg0
-      fpFinal = fp0
-        { fpInclude = if null cliIncludeGlobs then fpInclude fp0 else cliIncludeGlobs
-        , fpExclude = fpExclude fp0 <> cliExcludeGlobs
-        }
-  pure cfg0 { scRules = rpFinal, scFiles = fpFinal }
+requireFiles :: InputMode -> Either AppError (NonEmpty FilePath)
+requireFiles = \case
+  InputFiles [] ->
+    Left (AppUsageError usageText)
+  InputFiles (firstFile : restFiles) ->
+    Right (firstFile :| restFiles)
+  InputStdin stdinName ->
+    Left
+      ( AppUsageError
+          ( "`--stdin` ("
+              <> T.pack stdinName
+              <> ") is only supported with `check`.\n\n"
+              <> usageText
+          )
+      )
 
-renderHarvestJson :: StrictConfig -> [SymbolEntry] -> Text
-renderHarvestJson _cfg entries =
-  T.unlines
-    [ "{"
-    , "  \"count\": " <> T.pack (show (length entries)) <> ","
-    , "  \"symbols\": ["
-      <> T.intercalate "," (map entryJson entries)
-      <> (if null entries then "" else "\n  ")
-      <> "]"
-    , "}"
-    ]
+readUtf8Checked :: FilePath -> IO (Either AppError Text)
+readUtf8Checked fp = do
+  bytesRes <- try @IOException (BS.readFile fp)
+  pure $ case bytesRes of
+    Left ioErr ->
+      Left (AppIoError fp (T.pack (displayException ioErr)))
+    Right rawBytes -> case TE.decodeUtf8' rawBytes of
+      Left decErr ->
+        Left (AppIoError fp ("Invalid UTF-8 encoding: " <> T.pack (displayException decErr)))
+      Right txt ->
+        Right txt
+
+readStdinChecked :: FilePath -> IO (Either AppError Text)
+readStdinChecked stdinLabel = do
+  bytesRes <- try @IOException BS.getContents
+  pure $ case bytesRes of
+    Left ioErr ->
+      Left (AppIoError stdinLabel (T.pack (displayException ioErr)))
+    Right rawBytes -> case TE.decodeUtf8' rawBytes of
+      Left decErr ->
+        Left (AppIoError stdinLabel ("Invalid UTF-8 encoding: " <> T.pack (displayException decErr)))
+      Right txt ->
+        Right txt
+
+writeUtf8Checked :: FilePath -> Text -> IO (Either AppError ())
+writeUtf8Checked fp content = do
+  writeRes <- try @IOException (BS.writeFile fp (TE.encodeUtf8 content))
+  pure $ case writeRes of
+    Left ioErr -> Left (AppIoError fp (T.pack (displayException ioErr)))
+    Right ()   -> Right ()
+
+mapEitherM :: (a -> IO (Either e b)) -> [a] -> IO (Either e [b])
+mapEitherM action = go []
   where
-    entryJson SymbolEntry {..} =
-      "\n    {\"id\": " <> esc (unSymbolId symId)
-      <> ", \"sort\": " <> esc (T.pack (show symSort))
-      <> ", \"origin\": " <> esc (T.pack (show symOrigin)) <> "}"
-    esc t = "\"" <> T.replace "\"" "\\\"" (T.replace "\\" "\\\\" t) <> "\""
+    go accRev = \case
+      [] -> pure (Right (reverse accRev))
+      (x : xs) -> do
+        res <- action x
+        case res of
+          Left err -> pure (Left err)
+          Right y  -> go (y : accRev) xs
 
-readUtf8 :: FilePath -> IO Text
-readUtf8 fp = TE.decodeUtf8With lenientDecode <$> BS.readFile fp
+mapEitherM_ :: (a -> IO (Either e ())) -> [a] -> IO (Either e ())
+mapEitherM_ action = \case
+  [] -> pure (Right ())
+  (x : xs) -> do
+    res <- action x
+    case res of
+      Left err -> pure (Left err)
+      Right () -> mapEitherM_ action xs
 
-requireFilesOrStdin :: Bool -> [FilePath] -> IO ()
-requireFilesOrStdin allowStdin files
-  | allowStdin || not (null files) = pure ()
-  | otherwise = dieUsage usageText
-
-dieUsage :: Text -> IO a
-dieUsage msg = do
-  TIO.hPutStrLn stderr msg
-  exitWith (ExitFailure 2)
-
-orElse :: Maybe a -> Maybe a -> Maybe a
-orElse (Just x) _ = Just x
-orElse Nothing  y = y
-
-listToMaybeText :: [FilePath] -> Maybe Text
-listToMaybeText (x : _) = Just (T.pack x)
-listToMaybeText []      = Nothing
-
-parseArgs :: CLIArgs -> [String] -> Either (ExitCode, Text) CLIArgs
-parseArgs acc = \case
-  [] -> Right acc
-  ("--help" : _)    -> Left (ExitSuccess, usageText)
-  ("-h" : _)        -> Left (ExitSuccess, usageText)
-  ("--version" : _) -> Left (ExitSuccess, "strict " <> toolVersionText)
-  ("-V" : _)        -> Left (ExitSuccess, "strict " <> toolVersionText)
-
-  ("check" : rest)      | cliCmd acc == CmdCheck && null (cliFiles acc) -> parseArgs (acc { cliCmd = CmdCheck }) rest
-  ("lint" : rest)       | cliCmd acc == CmdCheck && null (cliFiles acc) -> parseArgs (acc { cliCmd = CmdCheck }) rest
-  ("compare" : rest)    | cliCmd acc == CmdCheck && null (cliFiles acc) -> parseArgs (acc { cliCmd = CmdCompare }) rest
-  ("dump-types" : rest) | cliCmd acc == CmdCheck && null (cliFiles acc) -> parseArgs (acc { cliCmd = CmdDumpTypes }) rest
-  ("harvest" : rest)    | cliCmd acc == CmdCheck && null (cliFiles acc) -> parseArgs (acc { cliCmd = CmdHarvest }) rest
-  ("rules" : rest)      | cliCmd acc == CmdCheck && null (cliFiles acc) -> parseArgs (acc { cliCmd = CmdRules }) rest
-  ("list-rules" : rest) | cliCmd acc == CmdCheck && null (cliFiles acc) -> parseArgs (acc { cliCmd = CmdRules }) rest
-  ("explain" : rest)    | cliCmd acc == CmdCheck && null (cliFiles acc) -> parseArgs (acc { cliCmd = CmdExplain }) rest
-  ("init" : rest)       | cliCmd acc == CmdCheck && null (cliFiles acc) -> parseArgs (acc { cliCmd = CmdInit }) rest
-
-  ("--repo" : dir : rest) ->
-    parseArgs (acc { cliRepoDir = Just dir }) rest
-  ("--config" : cfg : rest) ->
-    parseArgs (acc { cliConfigPath = Just cfg }) rest
-  ("--format" : fmt : rest) ->
-    case parseOutputFormat (T.pack fmt) of
-      Right f -> parseArgs (acc { cliRender = (cliRender acc) { roFormat = f } }) rest
-      Left e  -> Left (ExitFailure 2, e)
-  ("--allow" : sel : rest) ->
-    parseArgs (acc { cliRuleOverrides = cliRuleOverrides acc <> [LintLevelOverride (T.pack sel) LevelAllow] }) rest
-  ("--warn" : sel : rest) ->
-    parseArgs (acc { cliRuleOverrides = cliRuleOverrides acc <> [LintLevelOverride (T.pack sel) LevelWarn] }) rest
-  ("--deny" : sel : rest) ->
-    parseArgs (acc { cliRuleOverrides = cliRuleOverrides acc <> [LintLevelOverride (T.pack sel) LevelDeny] }) rest
-  ("--forbid" : sel : rest) ->
-    parseArgs (acc { cliRuleOverrides = cliRuleOverrides acc <> [LintLevelOverride (T.pack sel) LevelForbid] }) rest
-  ("--select" : sel : rest) ->
-    parseArgs (acc { cliSelectSelectors = cliSelectSelectors acc <> [T.pack sel] }) rest
-  ("--profile" : p : rest) ->
-    case parseRuleProfile (T.pack p) of
-      Right prof -> parseArgs (acc { cliProfileOverride = Just prof }) rest
-      Left e     -> Left (ExitFailure 2, e)
-  ("--deny-warnings" : rest) ->
-    parseArgs (acc { cliDenyWarnings = True }) rest
-  ("--fix" : rest) ->
-    parseArgs (acc { cliFix = True }) rest
-  ("--fix-dry-run" : rest) ->
-    parseArgs (acc { cliFix = True, cliFixDryRun = True }) rest
-  ("--stdin" : rest) ->
-    parseArgs (acc { cliStdin = True }) rest
-  ("--stdin-filename" : nm : rest) ->
-    parseArgs (acc { cliStdin = True, cliStdinName = nm }) rest
-  ("--include" : pat : rest) ->
-    parseArgs (acc { cliIncludeGlobs = cliIncludeGlobs acc <> [T.pack pat] }) rest
-  ("--exclude" : pat : rest) ->
-    parseArgs (acc { cliExcludeGlobs = cliExcludeGlobs acc <> [T.pack pat] }) rest
-  ("--no-ignore" : rest) ->
-    parseArgs (acc { cliNoIgnore = True }) rest
-  ("--report-unused-directives" : rest) ->
-    parseArgs (acc { cliReportUnusedDirectives = True }) rest
-  ("--force" : rest) ->
-    parseArgs (acc { cliForce = True }) rest
-  ("--quiet" : rest) ->
-    parseArgs (acc { cliQuiet = True, cliShowTiming = False }) rest
-  ("-q" : rest) ->
-    parseArgs (acc { cliQuiet = True, cliShowTiming = False }) rest
-  ("--parser" : p : rest) ->
-    case p of
-      "chart-nf"  -> parseArgs (acc { cliParser = UseChartNF }) rest
-      "sr-greedy" -> parseArgs (acc { cliParser = UseShiftReduce 1 }) rest
-      "sr-beam"   -> parseArgs (acc { cliParser = UseShiftReduce 16 }) rest
-      _           -> Left (ExitFailure 2, "Unknown --parser mode: " <> T.pack p <> " (expected chart-nf|sr-greedy|sr-beam)")
-  ("--discourse" : d : rest) ->
-    case d of
-      "centering-qud" -> parseArgs (acc { cliDiscourse = UseCenteringQUD }) rest
-      "entity-grid"   -> parseArgs (acc { cliDiscourse = UseEntityGrid }) rest
-      "both"          -> parseArgs (acc { cliDiscourse = UseHybridDiscourse }) rest
-      _               -> Left (ExitFailure 2, "Unknown --discourse mode: " <> T.pack d)
-  ("--structure" : s : rest) ->
-    case s of
-      "jaccard-gini" -> parseArgs (acc { cliStructure = UseJaccardGini }) rest
-      "jsd"          -> parseArgs (acc { cliStructure = UseSortalJSD }) rest
-      "both"         -> parseArgs (acc { cliStructure = UseHybridStructure }) rest
-      _              -> Left (ExitFailure 2, "Unknown --structure mode: " <> T.pack s)
-  ("--no-color" : rest) ->
-    parseArgs (acc { cliRender = (cliRender acc) { roUseColor = False } }) rest
-  ("--brief" : rest) ->
-    parseArgs (acc { cliRender = (cliRender acc) { roShowExplanations = False, roShowPatches = False } }) rest
-
-  (opt : [])
-    | opt `elem` ["--repo", "--config", "--format", "--allow", "--warn", "--deny", "--forbid", "--select", "--profile", "--stdin-filename", "--include", "--exclude", "--parser", "--discourse", "--structure"] ->
-        Left (ExitFailure 2, "Option `" <> T.pack opt <> "` requires an argument.")
-  (flag : _)
-    | "-" `T.isPrefixOf` T.pack flag ->
-        Left (ExitFailure 2, "Unrecognized flag: " <> T.pack flag <> "\n\n" <> usageText)
-  (file : rest) ->
-    parseArgs (acc { cliFiles = cliFiles acc <> [file] }) rest
-
-usageText :: Text
-usageText = T.unlines
-  [ "Usage: strict <command> [options] <files|dirs...>"
-  , ""
-  , "STRICT -- Syntactic Type-checker for Relational Inference, Collocation, and Terminology"
-  , ""
-  , "Commands:"
-  , "  check <paths...>       Type-check Markdown files or directories (default)"
-  , "  rules                  List all diagnostic rules, bands, stability tiers & active levels"
-  , "  explain <CODE|SLUG>    Show formal judgment, literature citation & examples for a rule"
-  , "  init                   Scaffold a starter `strict.toml` in --repo or current directory"
-  , "  compare <files...>     Run head-to-head algorithmic comparison & telemetry"
-  , "  dump-types <files...>  Inspect CCG supertags, SemSig LFs, Centering/QUD, and Entity Grids"
-  , "  harvest --repo <dir>   Inspect static symbol table \\Gamma_ext harvested from a repository"
-  , ""
-  , "Allowlist / Denylist & Policy Options:"
-  , "  --config <file>                        Explicit path to `strict.toml`"
-  , "  --profile <strict|standard|relaxed>    Select baseline rule enforcement profile"
-  , "  --select <CODE|SLUG|BAND|PILLAR>       Only run rules matching selector (repeatable)"
-  , "  --allow <SELECTOR>                     Suppress matching rule(s) (repeatable)"
-  , "  --warn <SELECTOR>                      Downgrade matching rule(s) to warnings"
-  , "  --deny <SELECTOR>                      Promote matching rule(s) to errors"
-  , "  --forbid <SELECTOR>                    Enforce as non-suppressible error"
-  , "  --deny-warnings                        Treat all warnings as errors (exit code 1)"
-  , "  --include <glob>                       Override file include glob (repeatable)"
-  , "  --exclude <glob>                       Append file exclude glob (repeatable)"
-  , "  --no-ignore                            Bypass [files] exclude globs during dir walk"
-  , "  --report-unused-directives             Warn on unused `<!-- strict-disable* -->` comments"
-  , ""
-  , "Execution & Output Options:"
-  , "  --repo <dir>                           Harvest closed-world signature \\Gamma_ext from repo"
-  , "  --format <text|compact|json|sarif|github>  Diagnostic output format (default: text)"
-  , "  --fix                                  Apply safe deterministic rewrites in-place"
-  , "  --fix-dry-run                          Preview safe rewrites as a unified-style diff"
-  , "  --stdin [--stdin-filename <name>]      Read Markdown prose from stdin"
-  , "  --parser <chart-nf|sr-greedy|sr-beam>  Select categorial parser"
-  , "  --discourse <centering-qud|entity-grid|both>"
-  , "  --structure <jaccard-gini|jsd|both>"
-  , "  --brief                                Compact single-line compiler diagnostics"
-  , "  --no-color                             Disable ANSI escape sequences"
-  , "  -q, --quiet                            Suppress non-diagnostic status lines"
-  , "  -V, --version                          Print STRICT version"
-  , "  -h, --help                             Show this help message"
-  ]
+mapLeft :: (a -> b) -> Either a c -> Either b c
+mapLeft f = \case
+  Left e  -> Left (f e)
+  Right x -> Right x

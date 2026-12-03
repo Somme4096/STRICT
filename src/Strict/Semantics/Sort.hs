@@ -1,12 +1,28 @@
+{-# LANGUAGE DataKinds, GADTs, KindSignatures, NamedFieldPuns #-}
+
 -- | Ontological sort semilattice, Pustejovsky-style coercive subtyping,
 -- referent grounding discipline, modification modes, and the graded
 -- witness/obligation coeffect algebra.
 module Strict.Semantics.Sort
   ( SymbolId (..)
+  , SymbolIdError (..)
+  , renderSymbolIdError
+  , mkSymbolId
   , OntoSort (..)
+  , SortParseError (..)
+  , renderSortParseError
+  , ontoSortName
+  , parseOntoSort
+  , ParentRelation (..)
+  , parentRelation
+  , parentSort
+  , ancestorsNE
+  , ancestors
   , isSubsort
   , joinSort
   , meetSort
+  , CoercionRule (..)
+  , renderCoercionRule
   , CoercionResult (..)
   , checkSelection
   , DeicticKind (..)
@@ -20,9 +36,19 @@ module Strict.Semantics.Sort
   , emitObligation
   , emitWitness
   , emitDiag
+  , EffectPhase (..)
+  , CoeffectState (..)
+  , WitnessStrength (..)
+  , classifyWitnesses
+  , dischargeCoeffects
   , dischargeClauseEffects
   ) where
 
+import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.List.NonEmpty as NE
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Strict.Types.Span
@@ -30,6 +56,27 @@ import Strict.Types.Span
 -- | Canonical identifier in the static repository signature \Sigma / \Gamma.
 newtype SymbolId = SymbolId { unSymbolId :: Text }
   deriving stock (Eq, Ord, Show)
+
+-- | Validation failures when constructing a canonical 'SymbolId'.
+data SymbolIdError
+  = EmptySymbolId
+  | BlankSymbolId
+  deriving stock (Eq, Show)
+
+-- | Render a 'SymbolIdError' into human-readable text.
+renderSymbolIdError :: SymbolIdError -> Text
+renderSymbolIdError = \case
+  EmptySymbolId -> "Symbol identifier cannot be empty"
+  BlankSymbolId -> "Symbol identifier cannot be blank whitespace"
+
+-- | Construct a validated non-blank 'SymbolId'.
+mkSymbolId :: Text -> Either SymbolIdError SymbolId
+mkSymbolId raw
+  | T.null raw     = Left EmptySymbolId
+  | T.null trimmed = Left BlankSymbolId
+  | otherwise      = Right (SymbolId trimmed)
+  where
+    trimmed = T.strip raw
 
 -- | Bounded ontological sort hierarchy (\mathcal{K}, \sqsubseteq) inspired by
 -- Pustejovsky's Generative Lexicon formal/telic/agentive qualia structure.
@@ -62,38 +109,104 @@ data OntoSort
   | BotSort
   deriving stock (Eq, Ord, Enum, Bounded, Show)
 
+-- | Validation failure when parsing an 'OntoSort' from text.
+data SortParseError = UnknownSortName !Text
+  deriving stock (Eq, Show)
+
+-- | Render a 'SortParseError' into human-readable text.
+renderSortParseError :: SortParseError -> Text
+renderSortParseError = \case
+  UnknownSortName raw -> "Unknown ontological sort: \"" <> raw <> "\""
+
+-- | Canonical constructor name of an 'OntoSort'.
+ontoSortName :: OntoSort -> Text
+ontoSortName = \case
+  TopSort     -> "TopSort"
+  Artifact    -> "Artifact"
+  Component   -> "Component"
+  Endpoint    -> "Endpoint"
+  Channel     -> "Channel"
+  Data        -> "Data"
+  Container   -> "Container"
+  Config      -> "Config"
+  Eventuality -> "Eventuality"
+  Process     -> "Process"
+  Abstract    -> "Abstract"
+  Fault       -> "Fault"
+  Metric      -> "Metric"
+  Protocol    -> "Protocol"
+  Agent       -> "Agent"
+  BotSort     -> "BotSort"
+
+ontoSortByName :: Map Text OntoSort
+ontoSortByName =
+  Map.fromList
+    [ (T.toCaseFold (ontoSortName s), s)
+    | s <- [minBound .. maxBound]
+    ]
+
+-- | Case-insensitively parse any of the 16 'OntoSort' constructors.
+parseOntoSort :: Text -> Either SortParseError OntoSort
+parseOntoSort raw =
+  let stripped = T.strip raw
+  in case Map.lookup (T.toCaseFold stripped) ontoSortByName of
+       Just s  -> Right s
+       Nothing -> Left (UnknownSortName stripped)
+
+-- | Direct parent position of an 'OntoSort' in the bounded semilattice.
+data ParentRelation
+  = AtTop
+  | HasParent !OntoSort
+  | AtBottom
+  deriving stock (Eq, Show)
+
+-- | Explicit parent relation across all 16 ontological sorts.
+parentRelation :: OntoSort -> ParentRelation
+parentRelation = \case
+  TopSort     -> AtTop
+  Artifact    -> HasParent TopSort
+  Eventuality -> HasParent TopSort
+  Abstract    -> HasParent TopSort
+  Agent       -> HasParent TopSort
+  Component   -> HasParent Artifact
+  Data        -> HasParent Artifact
+  Endpoint    -> HasParent Component
+  Channel     -> HasParent Component
+  Container   -> HasParent Data
+  Config      -> HasParent Data
+  Process     -> HasParent Eventuality
+  Fault       -> HasParent Abstract
+  Metric      -> HasParent Abstract
+  Protocol    -> HasParent Abstract
+  BotSort     -> AtBottom
+
+-- | Immediate supertype of an 'OntoSort', if one exists.
+parentSort :: OntoSort -> Maybe OntoSort
+parentSort s = case parentRelation s of
+  AtTop       -> Nothing
+  HasParent p -> Just p
+  AtBottom    -> Nothing
+
 -- | Reflexive-transitive subsort relation \kappa_1 \sqsubseteq \kappa_2.
 isSubsort :: OntoSort -> OntoSort -> Bool
 isSubsort s1 s2
   | s1 == s2      = True
   | s1 == BotSort = True
   | s2 == TopSort = True
-  | otherwise     = case parentSort s1 of
-      Nothing -> False
-      Just p  -> isSubsort p s2
+  | otherwise = case parentRelation s1 of
+      AtTop       -> False
+      HasParent p -> isSubsort p s2
+      AtBottom    -> True
 
-parentSort :: OntoSort -> Maybe OntoSort
-parentSort = \case
-  TopSort     -> Nothing
-  Artifact    -> Just TopSort
-  Eventuality -> Just TopSort
-  Abstract    -> Just TopSort
-  Agent       -> Just TopSort
-  Component   -> Just Artifact
-  Data        -> Just Artifact
-  Endpoint    -> Just Component
-  Channel     -> Just Component
-  Container   -> Just Data
-  Config      -> Just Data
-  Process     -> Just Eventuality
-  Fault       -> Just Abstract
-  Metric      -> Just Abstract
-  Protocol    -> Just Abstract
-  BotSort     -> Nothing
+-- | Non-empty upward chain of ancestors ending at 'TopSort'.
+ancestorsNE :: OntoSort -> NonEmpty OntoSort
+ancestorsNE s = case parentRelation s of
+  AtTop       -> TopSort :| []
+  HasParent p -> s NE.<| ancestorsNE p
+  AtBottom    -> BotSort :| ([Artifact .. Agent] <> [TopSort])
 
 ancestors :: OntoSort -> [OntoSort]
-ancestors BotSort = [minBound .. maxBound]
-ancestors s = s : maybe [] ancestors (parentSort s)
+ancestors = NE.toList . ancestorsNE
 
 -- | Least upper bound (\sqcup) in (\mathcal{K}, \sqsubseteq).
 joinSort :: OntoSort -> OntoSort -> OntoSort
@@ -101,10 +214,8 @@ joinSort s1 s2
   | isSubsort s1 s2 = s2
   | isSubsort s2 s1 = s1
   | otherwise =
-      let a2 = ancestors s2
-      in case [x | x <- ancestors s1, x `elem` a2] of
-           (lub : _) -> lub
-           []        -> TopSort
+      let a2 = NE.toList (ancestorsNE s2)
+      in fromMaybe TopSort (listToMaybe (NE.filter (`elem` a2) (ancestorsNE s1)))
 
 -- | Greatest lower bound (\sqcap) in (\mathcal{K}, \sqsubseteq).
 meetSort :: OntoSort -> OntoSort -> OntoSort
@@ -113,29 +224,47 @@ meetSort s1 s2
   | isSubsort s2 s1 = s2
   | otherwise       = BotSort
 
+-- | Licensed Pustejovsky-style generative / metonymic sort coercions.
+data CoercionRule
+  = EventiveQualiaEndpointToProcess
+  | ConstitutiveContainerToComponent
+  | FormalRepProtocolToData
+  | MetonymicAgentToComponent
+  deriving stock (Eq, Ord, Enum, Bounded, Show)
+
+-- | Render a 'CoercionRule' into a human-readable explanation.
+renderCoercionRule :: CoercionRule -> Text
+renderCoercionRule = \case
+  EventiveQualiaEndpointToProcess  -> "eventive-qualia coercion (Endpoint ~> Process)"
+  ConstitutiveContainerToComponent -> "constitutive coercion (Container ~> Component)"
+  FormalRepProtocolToData          -> "formal-representation coercion (Protocol ~> Data)"
+  MetonymicAgentToComponent        -> "metonymic-subsystem coercion (Agent ~> Component)"
+
 -- | Result of checking argument sort \kappa_{arg} against functor selectional
 -- restriction \kappa_{req}. Supports Pustejovsky-style dot-object / qualia
 -- type coercion when extensional subtyping fails.
 data CoercionResult
   = Subsumed
-  | Coerced !Text !OntoSort
+  | Coerced !CoercionRule !OntoSort
   | SortClash !OntoSort !OntoSort
   deriving stock (Eq, Ord, Show)
 
 -- | Selectional restriction check with licensed metonymic / qualia coercions
 -- (note: blanket Component ~> Agent coercion is intentionally omitted per
--- Asher 2011 TCL so inanimate artifacts cannot satisfy animate Agent frames!).
+-- Asher 2011 TCL so inanimate artifacts cannot satisfy animate Agent frames;
+-- constitutive Container ~> Component coercion verifies @Component `isSubsort` reqSort@
+-- so Container never falsely satisfies Endpoint, Channel, or BotSort).
 checkSelection :: OntoSort -> OntoSort -> CoercionResult
 checkSelection argSort reqSort
   | argSort `isSubsort` reqSort = Subsumed
   | argSort == Endpoint && reqSort == Process =
-      Coerced "eventive-qualia coercion (Endpoint ~> Process)" Process
-  | argSort == Container && reqSort `isSubsort` Component =
-      Coerced "constitutive coercion (Container ~> Component)" Component
+      Coerced EventiveQualiaEndpointToProcess Process
+  | argSort == Container && Component `isSubsort` reqSort =
+      Coerced ConstitutiveContainerToComponent Component
   | argSort == Protocol && reqSort == Data =
-      Coerced "formal-representation coercion (Protocol ~> Data)" Data
+      Coerced FormalRepProtocolToData Data
   | argSort == Agent && reqSort == Component =
-      Coerced "metonymic-subsystem coercion (Agent ~> Component)" Component
+      Coerced MetonymicAgentToComponent Component
   | otherwise = SortClash argSort reqSort
 
 -- | Referential / anaphoric indexicality kinds.
@@ -161,13 +290,13 @@ data RefStatus
 -- closed-class CS primitives (OpenTerm, AutonymousCode, and Unbound* cannot forge witnesses!).
 isGroundedOrPrim :: RefStatus -> Bool
 isGroundedOrPrim = \case
-  Grounded _        -> True
-  BoundAlias _ _    -> True
-  StdPrimitive _    -> True
-  UnboundMetaphor _ -> False
-  AutonymousCode _  -> False
-  Deictic _         -> False
-  OpenTerm _        -> False
+  Grounded {}        -> True
+  BoundAlias {}      -> True
+  StdPrimitive {}    -> True
+  UnboundMetaphor {} -> False
+  AutonymousCode {}  -> False
+  Deictic {}         -> False
+  OpenTerm {}        -> False
 
 -- | Semantic modification / collocation mode \mu (Kamp & Partee 1995; Kennedy 2007).
 data CollocMode
@@ -237,30 +366,64 @@ emitWitness w = CoeffectBag [] [w] []
 emitDiag :: Diagnostic -> CoeffectBag
 emitDiag d = CoeffectBag [] [] [d]
 
--- | Clausal boundary discharge rule (T-EvalDischarge / T-DegreeWitness):
--- Quantitative or asymptotic witnesses discharge both SubsectiveGradable and
--- EvaluativeSpeaker obligations; mechanistic adjuncts ("by retrying...",
--- "via `RingBuffer`") discharge EvaluativeSpeaker obligations.
-dischargeClauseEffects :: CoeffectBag -> [Diagnostic]
-dischargeClauseEffects CoeffectBag {..} =
-  bagDiagnostics <> concatMap checkObl bagObligations
+-- | Type-level lifecycle phase of a clause's coeffect state.
+data EffectPhase
+  = PhaseOpen
+  | PhaseDischarged
+  deriving stock (Eq, Ord, Enum, Bounded, Show)
+
+-- | Indexed coeffect container enforcing that open obligations are discharged
+-- before diagnostics are extracted.
+data CoeffectState (p :: EffectPhase) where
+  OpenCoeffects       :: !CoeffectBag -> CoeffectState 'PhaseOpen
+  DischargedCoeffects :: ![Diagnostic] -> CoeffectState 'PhaseDischarged
+
+-- | Evidential strength classification of the witnesses present in a clause.
+data WitnessStrength
+  = NoWitness
+  | MechanisticOnly !(NonEmpty Witness)
+  | QuantitativeCapable !(NonEmpty Witness)
+  deriving stock (Eq, Show)
+
+-- | Classify a clause's witness bag into its evidential 'WitnessStrength'.
+classifyWitnesses :: [Witness] -> WitnessStrength
+classifyWitnesses ws =
+  let (quants, mechs) = foldr partitionWitness ([], []) ws
+  in case NE.nonEmpty quants of
+       Just qNE -> QuantitativeCapable qNE
+       Nothing  -> case NE.nonEmpty mechs of
+         Just mNE -> MechanisticOnly mNE
+         Nothing  -> NoWitness
   where
-    hasQuantWitness = any isQuant bagWitnesses
-    hasAnyEvalWitness = hasQuantWitness || any isMech bagWitnesses
+    partitionWitness w (qs, ms) = case w of
+      WQuantitative {}   -> (w : qs, ms)
+      WAsymptotic {}     -> (w : qs, ms)
+      WMechanistic {}    -> (qs, w : ms)
+      WConcreteSymbol {} -> (qs, w : ms)
 
-    isQuant = \case
-      WQuantitative _ _ -> True
-      WAsymptotic _ _   -> True
-      _                 -> False
+-- | Discharge open coeffect obligations into final diagnostics using an
+-- indexed phase transition from 'PhaseOpen' to 'PhaseDischarged'.
+dischargeCoeffects :: CoeffectState 'PhaseOpen -> CoeffectState 'PhaseDischarged
+dischargeCoeffects (OpenCoeffects CoeffectBag { bagObligations, bagWitnesses, bagDiagnostics }) =
+  let strength = classifyWitnesses bagWitnesses
+  in DischargedCoeffects (bagDiagnostics <> concatMap (checkObl strength) bagObligations)
+  where
+    strengthDischargesEval :: WitnessStrength -> Bool
+    strengthDischargesEval = \case
+      NoWitness              -> False
+      MechanisticOnly {}     -> True
+      QuantitativeCapable {} -> True
 
-    isMech = \case
-      WMechanistic _ _    -> True
-      WConcreteSymbol _ _ -> True
-      _                   -> False
+    strengthDischargesMeasure :: WitnessStrength -> Bool
+    strengthDischargesMeasure = \case
+      NoWitness              -> False
+      MechanisticOnly {}     -> False
+      QuantitativeCapable {} -> True
 
-    checkObl = \case
-      NeedEvaluativeWitness {..}
-        | hasAnyEvalWitness -> []
+    checkObl :: WitnessStrength -> Obligation -> [Diagnostic]
+    checkObl strength = \case
+      NeedEvaluativeWitness { oblModifier, oblModSpan, oblHeadText, oblFullSpan }
+        | strengthDischargesEval strength -> []
         | otherwise ->
             [ Diagnostic
                 { diagCode = E303_UnwitnessedEvaluative
@@ -291,8 +454,8 @@ dischargeClauseEffects CoeffectBag {..} =
                     ]
                 }
             ]
-      NeedMeasureWitness {..}
-        | hasQuantWitness -> []
+      NeedMeasureWitness { oblModifier, oblModSpan, oblHeadText, oblFullSpan }
+        | strengthDischargesMeasure strength -> []
         | otherwise ->
             [ Diagnostic
                 { diagCode = E304_UnmeasuredGradable
@@ -324,3 +487,12 @@ dischargeClauseEffects CoeffectBag {..} =
                     ]
                 }
             ]
+
+-- | Clausal boundary discharge rule (T-EvalDischarge / T-DegreeWitness):
+-- Quantitative or asymptotic witnesses discharge both SubsectiveGradable and
+-- EvaluativeSpeaker obligations; mechanistic adjuncts ("by retrying...",
+-- "via `RingBuffer`") discharge EvaluativeSpeaker obligations.
+dischargeClauseEffects :: CoeffectBag -> [Diagnostic]
+dischargeClauseEffects bag =
+  case dischargeCoeffects (OpenCoeffects bag) of
+    DischargedCoeffects diags -> diags

@@ -1,3 +1,5 @@
+{-# LANGUAGE NamedFieldPuns #-}
+
 -- | Compositional Type-Checking of Inline `code` Quotation & Code-Switching:
 --
 --   1. Poplack (1980) Free-Morpheme Constraint (`T-Quote-FreeMorpheme`):
@@ -25,12 +27,31 @@
 --      Flags conceptual prose clauses whose Matrix-Language syntactic frame
 --      collapses under >= 5 disjoint (uncoordinated) Embedded-Language islands.
 module Strict.Syntax.Quotation
-  ( analyzeAndUnwrapSentenceQuotes
+  ( BoundMorpheme (..)
+  , RightNeighbor (..)
+  , QuotedFunctorKind (..)
+  , renderQuotedFunctorKind
+  , DetPhraseState (..)
+  , QuoteWalkState (..)
+  , IslandScanState (..)
+  , CodeTokenVerdict (..)
+  , codeTokenVerdictResult
+  , MLFCheckResult (..)
+  , checkMLFStatus
+  , checkMLFSaturation
+  , inspectCodeToken
+  , analyzeAndUnwrapSentenceQuotes
   , analyzeAndUnwrapSentenceQuotesWith
   , hasObjectLanguageOrthography
+  , hasObjectLanguageOrthographyWith
   ) where
 
 import Data.Char (isLower)
+import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.List.NonEmpty as NE
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (listToMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -47,7 +68,11 @@ import Strict.Env.SymbolTable
   , lookupExactSymbol
   )
 import Strict.Lexicon.Supertagger
-  ( Token (..)
+  ( AdjEntry (..)
+  , AdvEntry (..)
+  , Token (..)
+  , TokenKind (..)
+  , VerbEntry (..)
   , architecturalMetaphors
   , lemmatizeVerb
   , lookupAdjectiveWith
@@ -55,18 +80,95 @@ import Strict.Lexicon.Supertagger
   , lookupStdPrimitive
   , lookupVerbEntryWith
   , singularizeNoun
+  , tokIsCode
   )
 import Strict.Semantics.Sort (unSymbolId)
 import Strict.Structure.SectionTree (SectionRole (..))
 import Strict.Types.Span
+
+-- | Closed vocabulary of bound English inflectional and genitive morphemes
+-- governed by Poplack's (1980) Free-Morpheme Constraint.
+data BoundMorpheme
+  = MorphPlural     -- ^ English plural suffix (`-s`, `-es`)
+  | MorphPossessive -- ^ English Saxon genitive clitic (`'s`, `\x2019s`)
+  | MorphPastPart   -- ^ Past / participial suffix (`-ed`, `-d`)
+  | MorphProg       -- ^ Progressive / gerund suffix (`-ing`)
+  | MorphAgentComp  -- ^ Agentive / comparative suffix (`-er`)
+  | MorphAdverbial  -- ^ Manner / speaker-oriented adverbial suffix (`-ly`)
+  deriving stock (Eq, Ord, Enum, Bounded, Show)
+
+-- | Explicit immediate right-context classification after an inline `code` token.
+data RightNeighbor
+  = EndOfSentence
+  | PunctBoundary !Token
+  | NextWord !Token
+  deriving stock (Eq, Show)
+
+-- | Matrix-language lexical functor category of an improperly quoted prose token.
+data QuotedFunctorKind
+  = QFKGrammaticalFunctor
+  | QFKAdverb
+  | QFKAdjective
+  | QFKVerb
+  deriving stock (Eq, Ord, Enum, Bounded, Show)
+
+-- | Render a 'QuotedFunctorKind' into its diagnostic phrase.
+renderQuotedFunctorKind :: QuotedFunctorKind -> Text
+renderQuotedFunctorKind = \case
+  QFKGrammaticalFunctor -> "grammatical functor"
+  QFKAdverb             -> "adverb"
+  QFKAdjective          -> "adjective"
+  QFKVerb               -> "verb"
+
+-- | Whether the left-to-right walk is inside an English DP `[Det (Adj)* _]`
+-- awaiting its N^0 head.
+data DetPhraseState
+  = NotInDetPhrase
+  | InDetPhrase
+  deriving stock (Eq, Show)
+
+-- | Explicit finite-state cursor for left-to-right Quine-Potts & Longobardi
+-- quotation inspection, eliminating illegal ungrounded DP states.
+data QuoteWalkState
+  = WalkStart
+  | WalkAfterProse !Token !DetPhraseState
+  | WalkAfterCode !Token
+  deriving stock (Eq, Show)
+
+-- | Finite-state scanner collapsing coordinated inline-code sequences into a
+-- single Embedded-Language island during MLF saturation analysis.
+data IslandScanState
+  = InMatrixProse
+  | InCodeIsland
+  deriving stock (Eq, Show)
+
+-- | Explicit outcome of inspecting a single inline `code` token.
+data CodeTokenVerdict
+  = CodeAccepted
+  | CodeRejected !Token !Diagnostic
+  deriving stock (Eq, Show)
+
+-- | Extract the output 'Token' and diagnostic list from a 'CodeTokenVerdict'.
+codeTokenVerdictResult :: Token -> CodeTokenVerdict -> (Token, [Diagnostic])
+codeTokenVerdictResult origTok = \case
+  CodeAccepted             -> (origTok, [])
+  CodeRejected unwrapped d -> (unwrapped, [d])
+
+-- | Explicit algebraic result of the Myers-Scotton (1993) MLF saturation check.
+data MLFCheckResult
+  = MLFExemptRole !SectionRole
+  | MLFTooShort !Int
+  | MLFWithinBudget !Int !Int
+  | MLFSaturated !Diagnostic
+  deriving stock (Eq, Show)
 
 -- | Validate inline `code` quotation syntax across a single sentence's token
 -- stream under default thresholds and lexicon policy.
 analyzeAndUnwrapSentenceQuotes
   :: SymbolTable
   -> SectionRole
-  -> [Token]
-  -> ([Token], [Diagnostic])
+  -> NonEmpty Token
+  -> (NonEmpty Token, [Diagnostic])
 analyzeAndUnwrapSentenceQuotes =
   analyzeAndUnwrapSentenceQuotesWith defaultThresholdConfig emptyLexiconPolicy
 
@@ -76,61 +178,84 @@ analyzeAndUnwrapSentenceQuotesWith
   -> LexiconPolicy
   -> SymbolTable
   -> SectionRole
-  -> [Token]
-  -> ([Token], [Diagnostic])
+  -> NonEmpty Token
+  -> (NonEmpty Token, [Diagnostic])
 analyzeAndUnwrapSentenceQuotesWith thresh lexPol symTbl secRole toks0 =
   let (toks1, morphDiags) = checkFreeMorphemeConstraint toks0
-      (toks2, quoteDiags) = walkContext Nothing False toks1
+      (toks2, quoteDiags) = walkContext WalkStart toks1
       mlfDiags            = checkMLFSaturation thresh secRole toks2
   in (toks2, morphDiags <> quoteDiags <> mlfDiags)
   where
     -- Step 1: Poplack (1980) Free-Morpheme Constraint on zero-gap affixation
-    checkFreeMorphemeConstraint :: [Token] -> ([Token], [Diagnostic])
-    checkFreeMorphemeConstraint = \case
+    checkFreeMorphemeConstraint :: NonEmpty Token -> (NonEmpty Token, [Diagnostic])
+    checkFreeMorphemeConstraint (t0 :| ts0) =
+      let passThrough =
+            let (rest', dRest) = checkFreeMorphemeRest ts0
+            in (t0 :| rest', dRest)
+      in case tokKind t0 of
+           TokProse      -> passThrough
+           TokInlineMath -> passThrough
+           TokInlineCode -> case ts0 of
+             [] -> passThrough
+             (t1 : rest1) ->
+               let mAffixed = case rest1 of
+                     [] -> trySuffix t0 t1 rest1
+                     (t2 : rest2) -> case trySplitPossessive t0 t1 t2 rest2 of
+                       Just resA -> Just resA
+                       Nothing   -> trySuffix t0 t1 rest1
+               in case mAffixed of
+                    Nothing -> passThrough
+                    Just (fusedTok, remToks, diag) ->
+                      let (rest', dRest) = checkFreeMorphemeRest remToks
+                      in (fusedTok :| rest', diag : dRest)
+
+    checkFreeMorphemeRest :: [Token] -> ([Token], [Diagnostic])
+    checkFreeMorphemeRest = \case
       [] -> ([], [])
-      -- Case A: `Code`' + s (3-token split apostrophe possessive)
-      (tCode : tApos : tS : rest)
-        | tokIsCode tCode
-        , not (tokIsCode tApos)
-        , not (tokIsCode tS)
-        , tokSurface tApos `elem` ["'", "\x2019"]
-        , tokLower tS == "s"
-        , isZeroGap (tokSpan tCode) (tokSpan tApos)
-        , isZeroGap (tokSpan tApos) (tokSpan tS) ->
-            let fullSpan = mergeSpan (tokSpan tCode) (tokSpan tS)
-                diag     = mkPossessiveCliticDiag tCode "'s" fullSpan
-                (rest', dRest) = checkFreeMorphemeConstraint rest
-            in (tCode : rest', diag : dRest)
+      (t : ts) ->
+        let (neOut, diags) = checkFreeMorphemeConstraint (t :| ts)
+        in (NE.toList neOut, diags)
 
-      -- Case B: `Code`s / `Code`'s / `Code`ed / `Code`ing (2-token zero-gap suffix)
-      (tCode : tSuf : rest)
-        | tokIsCode tCode
-        , not (tokIsCode tSuf)
-        , isZeroGap (tokSpan tCode) (tokSpan tSuf)
-        , isBoundEnglishMorpheme (tokLower tSuf) ->
-            let fullSpan = mergeSpan (tokSpan tCode) (tokSpan tSuf)
-                suf      = tokSurface tSuf
-                diag
-                  | tokLower tSuf `elem` ["'s", "\x2019s"] =
-                      mkPossessiveCliticDiag tCode suf fullSpan
-                  | otherwise =
-                      mkInflectionSuffixDiag tCode suf fullSpan
-                fusedTok = fuseAffixedCodeToken tCode (tokLower tSuf) fullSpan
-                (rest', dRest) = checkFreeMorphemeConstraint rest
-            in (fusedTok : rest', diag : dRest)
+    -- Case A: `Code`' + s (3-token split apostrophe possessive)
+    trySplitPossessive
+      :: Token -> Token -> Token -> [Token] -> Maybe (Token, [Token], Diagnostic)
+    trySplitPossessive tCode tApos tS rest
+      | isProseTok tApos
+      , isProseTok tS
+      , tokSurface tApos `elem` ["'", "\x2019"]
+      , tokLower tS == "s"
+      , isZeroGap (tokSpan tCode) (tokSpan tApos)
+      , isZeroGap (tokSpan tApos) (tokSpan tS) =
+          let fullSpan = mergeSpan (tokSpan tCode) (tokSpan tS)
+              diag     = mkPossessiveCliticDiag tCode "'s" fullSpan
+              fusedTok = tCode { tokSpan = fullSpan }
+          in Just (fusedTok, rest, diag)
+      | otherwise = Nothing
 
-      (t : rest) ->
-        let (rest', dRest) = checkFreeMorphemeConstraint rest
-        in (t : rest', dRest)
+    -- Case B: `Code`s / `Code`'s / `Code`ed / `Code`ing (2-token zero-gap suffix)
+    trySuffix
+      :: Token -> Token -> [Token] -> Maybe (Token, [Token], Diagnostic)
+    trySuffix tCode tSuf rest
+      | isProseTok tSuf
+      , isZeroGap (tokSpan tCode) (tokSpan tSuf)
+      , Just morphKind <- classifyBoundMorpheme (tokLower tSuf) =
+          let fullSpan = mergeSpan (tokSpan tCode) (tokSpan tSuf)
+              suf      = tokSurface tSuf
+              diag     = case morphKind of
+                MorphPossessive -> mkPossessiveCliticDiag tCode suf fullSpan
+                MorphPlural     -> mkInflectionSuffixDiag tCode MorphPlural suf fullSpan
+                MorphPastPart   -> mkInflectionSuffixDiag tCode MorphPastPart suf fullSpan
+                MorphProg       -> mkInflectionSuffixDiag tCode MorphProg suf fullSpan
+                MorphAgentComp  -> mkInflectionSuffixDiag tCode MorphAgentComp suf fullSpan
+                MorphAdverbial  -> mkInflectionSuffixDiag tCode MorphAdverbial suf fullSpan
+              fusedTok = fuseAffixedCodeToken tCode (tokLower tSuf) fullSpan
+          in Just (fusedTok, rest, diag)
+      | otherwise = Nothing
 
     isZeroGap :: Span -> Span -> Bool
     isZeroGap sp1 sp2 =
       posLine (spanEnd sp1) == posLine (spanStart sp2)
       && posCol (spanEnd sp1) == posCol (spanStart sp2)
-
-    isBoundEnglishMorpheme :: Text -> Bool
-    isBoundEnglishMorpheme w =
-      w `elem` ["s", "es", "'s", "\x2019s", "ed", "d", "ing", "er", "ly"]
 
     fuseAffixedCodeToken :: Token -> Text -> Span -> Token
     fuseAffixedCodeToken tCode lowSuf fullSpan
@@ -141,20 +266,18 @@ analyzeAndUnwrapSentenceQuotesWith thresh lexPol symTbl secRole toks0 =
           in Token
                { tokSurface = joined
                , tokLower   = T.toCaseFold joined
-               , tokIsCode  = False
-               , tokIsMath  = False
+               , tokKind    = TokProse
                , tokFocused = tokFocused tCode
                , tokSpan    = fullSpan
                }
       | otherwise =
           tCode { tokSpan = fullSpan }
 
-    mkInflectionSuffixDiag :: Token -> Text -> Span -> Diagnostic
-    mkInflectionSuffixDiag tCode suf fullSpan =
+    mkInflectionSuffixDiag :: Token -> BoundMorpheme -> Text -> Span -> Diagnostic
+    mkInflectionSuffixDiag tCode morphKind suf fullSpan =
       let stem = tokSurface tCode
-          patches =
-            if T.all isLower stem
-              then
+          patches
+            | T.all isLower stem =
                 [ EditPatch
                     { patchSummary =
                         "Unquote hybridized word `" <> stem <> "` + \"" <> suf <> "\""
@@ -163,15 +286,53 @@ analyzeAndUnwrapSentenceQuotesWith thresh lexPol symTbl secRole toks0 =
                     , patchApplicability = PatchSafe
                     }
                 ]
-              else
-                [ EditPatch
-                    { patchSummary =
-                        "Use analytic plural periphrasis for `" <> stem <> "`"
-                    , patchTargetSpan = fullSpan
-                    , patchReplacement = "`" <> stem <> "` instances"
-                    , patchApplicability = PatchSafe
-                    }
-                ]
+            | otherwise = case morphKind of
+                MorphPlural ->
+                  [ EditPatch
+                      { patchSummary =
+                          "Use analytic plural periphrasis for `" <> stem <> "`"
+                      , patchTargetSpan = fullSpan
+                      , patchReplacement = "`" <> stem <> "` instances"
+                      , patchApplicability = PatchSafe
+                      }
+                  ]
+                MorphPossessive -> []
+                MorphPastPart ->
+                  [ EditPatch
+                      { patchSummary =
+                          "Rewrite past/participial code-switch `" <> stem <> "` + \"-" <> suf <> "\" into analytic prose"
+                      , patchTargetSpan = fullSpan
+                      , patchReplacement = "<verb> `" <> stem <> "`"
+                      , patchApplicability = PatchPlaceholder
+                      }
+                  ]
+                MorphProg ->
+                  [ EditPatch
+                      { patchSummary =
+                          "Rewrite progressive/gerund code-switch `" <> stem <> "` + \"-" <> suf <> "\" into analytic prose"
+                      , patchTargetSpan = fullSpan
+                      , patchReplacement = "<verb-ing> `" <> stem <> "`"
+                      , patchApplicability = PatchPlaceholder
+                      }
+                  ]
+                MorphAgentComp ->
+                  [ EditPatch
+                      { patchSummary =
+                          "Rewrite comparative/agentive code-switch `" <> stem <> "` + \"-" <> suf <> "\" into analytic prose"
+                      , patchTargetSpan = fullSpan
+                      , patchReplacement = "`" <> stem <> "` <noun>"
+                      , patchApplicability = PatchPlaceholder
+                      }
+                  ]
+                MorphAdverbial ->
+                  [ EditPatch
+                      { patchSummary =
+                          "Rewrite adverbial code-switch `" <> stem <> "` + \"-" <> suf <> "\" into plain prose"
+                      , patchTargetSpan = fullSpan
+                      , patchReplacement = "<adverb>"
+                      , patchApplicability = PatchPlaceholder
+                      }
+                  ]
       in Diagnostic
            { diagCode = E101_QuotationalAbuse
            , diagSeverity = SevError
@@ -206,61 +367,128 @@ analyzeAndUnwrapSentenceQuotesWith thresh lexPol symTbl secRole toks0 =
            }
 
     -- Step 2: Context-sensitive Quine-Potts & Longobardi walk
-    -- `mPrevNonAdv` tracks the most recent non-adverbial token;
-    -- `inDetNP` is True when inside an English DP `[Det (Adj)* _]` awaiting its N^0 head!
-    walkContext :: Maybe Token -> Bool -> [Token] -> ([Token], [Diagnostic])
-    walkContext _ _ [] = ([], [])
-    walkContext mPrev inDetNP (t : ts)
-      | not (tokIsCode t) =
-          let low = tokLower t
-              inDetNP'
-                | low `elem` englishDeterminers = True
-                | inDetNP && isPrenominalModifierWith lexPol low = True
-                | otherwise = False
-              mPrev' =
-                if isIgnorableAdverbWith lexPol low then mPrev else Just t
-              (ts', dRest) = walkContext mPrev' inDetNP' ts
-          in (t : ts', dRest)
-      | otherwise =
-          let mNext = firstNonPunct ts
-              (tOut, mDiag) = inspectCodeToken lexPol symTbl mPrev inDetNP mNext t
-              (ts', dRest) = walkContext (Just tOut) False ts
-          in (tOut : ts', maybe dRest (: dRest) mDiag)
+    walkContext :: QuoteWalkState -> NonEmpty Token -> (NonEmpty Token, [Diagnostic])
+    walkContext st (t :| ts) =
+      let (tOut, st', diagsHere) = stepToken st t ts
+          (tsOut, dRest) = walkRest st' ts
+      in (tOut :| tsOut, diagsHere <> dRest)
 
-    firstNonPunct :: [Token] -> Maybe Token
-    firstNonPunct = \case
-      [] -> Nothing
-      (x : _)
-        | tokSurface x `elem` [",", ".", ";", ":", "!", "?", ")", "("] -> Nothing
-        | otherwise -> Just x
+    walkRest :: QuoteWalkState -> [Token] -> ([Token], [Diagnostic])
+    walkRest nextSt = \case
+      [] -> ([], [])
+      (x : xs) ->
+        let (neOut, ds) = walkContext nextSt (x :| xs)
+        in (NE.toList neOut, ds)
+
+    stepToken :: QuoteWalkState -> Token -> [Token] -> (Token, QuoteWalkState, [Diagnostic])
+    stepToken curSt tok restToks = case tokKind tok of
+      TokProse ->
+        (tok, stepProseState curSt tok, [])
+      TokInlineMath ->
+        (tok, WalkAfterProse tok NotInDetPhrase, [])
+      TokInlineCode ->
+        let nextNeighbor   = classifyRightNeighbor restToks
+            verdict        = inspectCodeToken lexPol symTbl curSt nextNeighbor tok
+            (tOut, diags)  = codeTokenVerdictResult tok verdict
+            nextSt         = case verdict of
+              CodeAccepted    -> WalkAfterCode tOut
+              CodeRejected {} -> WalkAfterProse tOut NotInDetPhrase
+        in (tOut, nextSt, diags)
+
+    stepProseState :: QuoteWalkState -> Token -> QuoteWalkState
+    stepProseState st t =
+      let low       = tokLower t
+          isDetWord = low `elem` englishDeterminers
+          isIgnAdv  = isIgnorableAdverbWith lexPol low
+          isPreMod  = isPrenominalModifierWith lexPol low
+          nextDet :: DetPhraseState -> DetPhraseState
+          nextDet prevDet
+            | isDetWord = InDetPhrase
+            | otherwise = case prevDet of
+                InDetPhrase
+                  | isPreMod  -> InDetPhrase
+                  | otherwise -> NotInDetPhrase
+                NotInDetPhrase -> NotInDetPhrase
+      in case st of
+           WalkStart ->
+             if isIgnAdv
+               then WalkStart
+               else WalkAfterProse t (nextDet NotInDetPhrase)
+           WalkAfterProse prevTok prevDet ->
+             let det' = nextDet prevDet
+             in if isIgnAdv
+                  then WalkAfterProse prevTok det'
+                  else WalkAfterProse t det'
+           WalkAfterCode prevCode ->
+             let det' = nextDet NotInDetPhrase
+             in if isIgnAdv
+                  then case det' of
+                    NotInDetPhrase -> WalkAfterCode prevCode
+                    InDetPhrase    -> WalkAfterProse t InDetPhrase
+                  else WalkAfterProse t det'
+
+    classifyRightNeighbor :: [Token] -> RightNeighbor
+    classifyRightNeighbor toks = case listToMaybe toks of
+      Nothing -> EndOfSentence
+      Just x -> case tokKind x of
+        TokProse
+          | tokSurface x `elem` sentenceBoundaryPuncts -> PunctBoundary x
+          | otherwise -> NextWord x
+        TokInlineCode -> NextWord x
+        TokInlineMath -> NextWord x
+
+isProseTok :: Token -> Bool
+isProseTok Token { tokKind } = case tokKind of
+  TokProse      -> True
+  TokInlineCode -> False
+  TokInlineMath -> False
+
+boundMorphemeMap :: Map Text BoundMorpheme
+boundMorphemeMap = Map.fromList
+  [ ("s",       MorphPlural)
+  , ("es",      MorphPlural)
+  , ("'s",      MorphPossessive)
+  , ("\x2019s", MorphPossessive)
+  , ("ed",      MorphPastPart)
+  , ("d",       MorphPastPart)
+  , ("ing",     MorphProg)
+  , ("er",      MorphAgentComp)
+  , ("ly",      MorphAdverbial)
+  ]
+
+classifyBoundMorpheme :: Text -> Maybe BoundMorpheme
+classifyBoundMorpheme w = Map.lookup w boundMorphemeMap
+
+sentenceBoundaryPuncts :: [Text]
+sentenceBoundaryPuncts = [",", ".", ";", ":", "!", "?", ")", "("]
 
 -- | Inspect a single backticked `Token` in its immediate syntactic frame
--- `(mPrev, inDetNP, mNext)`.
+-- (`QuoteWalkState` and `RightNeighbor`).
 inspectCodeToken
   :: LexiconPolicy
   -> SymbolTable
-  -> Maybe Token
-  -> Bool
-  -> Maybe Token
+  -> QuoteWalkState
+  -> RightNeighbor
   -> Token
-  -> (Token, Maybe Diagnostic)
-inspectCodeToken lexPol@LexiconPolicy {..} symTbl mPrev inDetNP mNext tok@Token {..}
+  -> CodeTokenVerdict
+inspectCodeToken lexPol@LexiconPolicy { lpAllowMetaphors, lpDenyTerms } symTbl walkSt nextNeighbor tok@Token { tokSurface, tokLower, tokSpan }
   -- 1. Genuine object-language orthography (`HttpRouter`, `n=15`, `--flag`, `a/b`,
   --    `Cargo.toml`, `XXX_XXXX`, `rdsh web`, 1-char variable `x`, reserved keyword `true`)
-  | hasObjectLanguageOrthographyWith lexPol tokSurface tokLower =
-      (tok, Nothing)
+  | checkOrthographyWith lexPol tokSurface tokLower =
+      CodeAccepted
 
   -- 2. Prenominal metalinguistic / specifier position before an unquoted classifier
   --    head noun (`the \`async\` keyword`, `the private \`dsh\` runtime`, `the \`web\` client`)
   --    or inside an explicit appositive definition (`hereafter the \`gateway\``)
-  | isMetalinguisticPrenominal mNext || isAfterAliasBinder mPrev =
-      (tok, Nothing)
+  | isMetalinguisticPrenominal nextNeighbor || isAfterAliasBinder walkSt =
+      CodeAccepted
 
   -- 3. Quine-Potts Mixed-Quotation Category Clash: active Matrix-Language functor,
   --    adverb, evaluative/gradable adjective, or finite/aux-governed verb!
-  | Just functorKind <- classifyQuotedFunctor lexPol symTbl mPrev mNext tokSurface tokLower =
-      let unwrapped = tok { tokIsCode = False }
-          diag = Diagnostic
+  | Just qfk <- classifyQuotedFunctor lexPol symTbl walkSt nextNeighbor tokSurface tokLower =
+      let functorKind = renderQuotedFunctorKind qfk
+          unwrapped   = tok { tokKind = TokProse }
+          diag        = Diagnostic
             { diagCode = E101_QuotationalAbuse
             , diagSeverity = SevError
             , diagSpan = tokSpan
@@ -283,17 +511,17 @@ inspectCodeToken lexPol@LexiconPolicy {..} symTbl mPrev inDetNP mNext tok@Token 
                     }
                 ]
             }
-      in (unwrapped, Just diag)
+      in CodeRejected unwrapped diag
 
   -- 4. Exact case-matched repository/glossary symbol (`rdsh`, `dsh`, `strict`)
-  | Just _ <- lookupCaseExactSymbol tokSurface symTbl =
-      (tok, Nothing)
+  | isCaseExactKnownSymbol tokSurface symTbl =
+      CodeAccepted
 
   -- 5. Metalinguistic Metaphor Laundering (`the \`gateway\``, `\`orchestrator\``)
   | (sing `elem` architecturalMetaphors && not (Set.member sing lpAllowMetaphors))
     || Set.member sing lpDenyTerms
     || Set.member tokLower lpDenyTerms =
-      let unwrapped = tok { tokIsCode = False }
+      let unwrapped = tok { tokKind = TokProse }
           diag = Diagnostic
             { diagCode = E101_QuotationalAbuse
             , diagSeverity = SevError
@@ -315,23 +543,25 @@ inspectCodeToken lexPol@LexiconPolicy {..} symTbl mPrev inDetNP mNext tok@Token 
                     }
                 ]
             }
-      in (unwrapped, Just diag)
+      in CodeRejected unwrapped diag
 
   -- 6. Longobardi (1994) D^0-Selection Clash: `Det + \`plain_english_noun\``
   --    (`The \`server\` sends a \`response\` to the \`user\``)
-  | inDetNP && isPlainEnglishCommonNoun sing =
-      let unwrapped = tok { tokIsCode = False }
+  | walkInDetPhrase walkSt && isPlainEnglishCommonNoun sing =
+      let unwrapped = tok { tokKind = TokProse }
           caseFixes = case lookupExactSymbol tokSurface symTbl of
-            Just e | unSymbolId (symId e) /= tokSurface ->
-              [ EditPatch
-                  { patchSummary =
-                      "Or cite exact-case symbol `" <> unSymbolId (symId e) <> "` from \\Gamma_ext"
-                  , patchTargetSpan = tokSpan
-                  , patchReplacement = "`" <> unSymbolId (symId e) <> "`"
-                  , patchApplicability = PatchSafe
-                  }
-              ]
-            _ -> []
+            Nothing -> []
+            Just e
+              | unSymbolId (symId e) /= tokSurface ->
+                  [ EditPatch
+                      { patchSummary =
+                          "Or cite exact-case symbol `" <> unSymbolId (symId e) <> "` from \\Gamma_ext"
+                      , patchTargetSpan = tokSpan
+                      , patchReplacement = "`" <> unSymbolId (symId e) <> "`"
+                      , patchApplicability = PatchSafe
+                      }
+                  ]
+              | otherwise -> []
           diag = Diagnostic
             { diagCode = E101_QuotationalAbuse
             , diagSeverity = SevError
@@ -354,13 +584,13 @@ inspectCodeToken lexPol@LexiconPolicy {..} symTbl mPrev inDetNP mNext tok@Token 
                   }
                 : caseFixes
             }
-      in (unwrapped, Just diag)
+      in CodeRejected unwrapped diag
 
   -- 7. Intra-Quotational English Plural Inflection (`rejects \`requests\` and logs \`errors\``)
   | tokLower /= sing
   , tokLower `notElem` pluralExemptCodeWords
   , isPlainEnglishCommonNoun sing =
-      let unwrapped = tok { tokIsCode = False }
+      let unwrapped = tok { tokKind = TokProse }
           diag = Diagnostic
             { diagCode = E101_QuotationalAbuse
             , diagSeverity = SevError
@@ -382,73 +612,121 @@ inspectCodeToken lexPol@LexiconPolicy {..} symTbl mPrev inDetNP mNext tok@Token 
                     }
                 ]
             }
-      in (unwrapped, Just diag)
+      in CodeRejected unwrapped diag
 
   | otherwise =
-      (tok, Nothing)
+      CodeAccepted
   where
     sing = singularizeNoun tokLower
+
+-- | Evaluate Myers-Scotton (1993) Matrix-Language Frame (MLF) saturation status
+-- for a non-empty sentence token stream.
+checkMLFStatus :: ThresholdConfig -> SectionRole -> NonEmpty Token -> MLFCheckResult
+checkMLFStatus ThresholdConfig { tcMlfMaxIslands, tcMlfMinCodePct } secRole toksNE =
+  case secRole of
+    RoleParatext         -> MLFExemptRole RoleParatext
+    RoleCatalog          -> MLFExemptRole RoleCatalog
+    RoleLifecycle {}     -> MLFExemptRole secRole
+    RolePlatformFiber {} -> MLFExemptRole secRole
+    RoleConceptual       -> evalMLF
+    RoleDocRoot          -> evalMLF
+  where
+    toks :: [Token]
+    toks = NE.toList toksNE
+
+    isContentTok :: Token -> Bool
+    isContentTok t = case tokKind t of
+      TokProse      -> tokSurface t `notElem` sentenceBoundaryPuncts
+      TokInlineCode -> True
+      TokInlineMath -> True
+
+    contentToks :: [Token]
+    contentToks = filter isContentTok toks
+
+    contentCount :: Int
+    contentCount = length contentToks
+
+    codeTokCount :: Int
+    codeTokCount = length (filter tokIsCode contentToks)
+
+    -- Collapse coordinated code sequences (`` `A`, `B`, and `C` `` or `` `rdsh` (`rustDSH`) ``)
+    -- into a single EL archipelago so enumerations in one argument slot are not overcounted!
+    numDisjointIslands :: Int
+    numDisjointIslands = countIslands InMatrixProse toks
+
+    countIslands :: IslandScanState -> [Token] -> Int
+    countIslands scanSt = \case
+      [] -> 0
+      (t : rest) -> case tokKind t of
+        TokInlineCode -> case scanSt of
+          InMatrixProse -> 1 + countIslands InCodeIsland rest
+          InCodeIsland  -> countIslands InCodeIsland rest
+        TokProse -> case scanSt of
+          InCodeIsland
+            | tokLower t `elem` [",", "and", "or", "/", "(", ")"] ->
+                countIslands InCodeIsland rest
+            | otherwise ->
+                countIslands InMatrixProse rest
+          InMatrixProse ->
+            countIslands InMatrixProse rest
+        TokInlineMath ->
+          countIslands InMatrixProse rest
+
+    evalMLF :: MLFCheckResult
+    evalMLF
+      | contentCount < 8 = MLFTooShort contentCount
+      | numDisjointIslands >= tcMlfMaxIslands
+      , codeTokCount * 100 >= contentCount * tcMlfMinCodePct =
+          let firstTok = NE.head toksNE
+              lastTok  = NE.last toksNE
+              sentSpan = mergeSpan (tokSpan firstTok) (tokSpan lastTok)
+              diag = Diagnostic
+                { diagCode = E103_CodeSwitchingSaturation
+                , diagSeverity = SevWarning
+                , diagSpan = sentSpan
+                , diagHeadline =
+                    "Matrix-Language Frame saturation: "
+                    <> T.pack (show numDisjointIslands)
+                    <> " disjoint inline `code` islands fragment a single prose clause"
+                , diagExplanation =
+                    "Under Myers-Scotton's (1993) Matrix-Language Frame (MLF) model, "
+                    <> "alternating across " <> T.pack (show numDisjointIslands)
+                    <> " uncoordinated Embedded-Language code spans ("
+                    <> T.pack (show codeTokCount) <> "/" <> T.pack (show contentCount)
+                    <> " content tokens) collapses the English clausal spine; factor "
+                    <> "dense operational parameters into a fenced code block or table."
+                , diagAlgorithm = "Myers-Scotton Matrix-Language Frame (T-Quote-MLF)"
+                , diagPatches = []
+                }
+          in MLFSaturated diag
+      | otherwise =
+          MLFWithinBudget numDisjointIslands codeTokCount
 
 -- | Myers-Scotton (1993) Matrix-Language Frame (MLF) saturation check:
 -- Counts disjoint (non-coordinated) Embedded-Language `code` islands inside a
 -- single narrative/conceptual clause (`E103_CodeSwitchingSaturation`).
-checkMLFSaturation :: ThresholdConfig -> SectionRole -> [Token] -> [Diagnostic]
-checkMLFSaturation ThresholdConfig {..} secRole toks
-  | secRole `notElem` [RoleConceptual, RoleDocRoot] = []
-  | length contentToks < 8 = []
-  | numDisjointIslands >= tcMlfMaxIslands && codeTokCount * 100 >= length contentToks * tcMlfMinCodePct =
-      case (toks, reverse toks) of
-        (firstTok : _, lastTok : _) ->
-          let sentSpan = mergeSpan (tokSpan firstTok) (tokSpan lastTok)
-          in [ Diagnostic
-                 { diagCode = E103_CodeSwitchingSaturation
-                 , diagSeverity = SevWarning
-                 , diagSpan = sentSpan
-                 , diagHeadline =
-                     "Matrix-Language Frame saturation: "
-                     <> T.pack (show numDisjointIslands)
-                     <> " disjoint inline `code` islands fragment a single prose clause"
-                 , diagExplanation =
-                     "Under Myers-Scotton's (1993) Matrix-Language Frame (MLF) model, "
-                     <> "alternating across " <> T.pack (show numDisjointIslands)
-                     <> " uncoordinated Embedded-Language code spans ("
-                     <> T.pack (show codeTokCount) <> "/" <> T.pack (show (length contentToks))
-                     <> " content tokens) collapses the English clausal spine; factor "
-                     <> "dense operational parameters into a fenced code block or table."
-                 , diagAlgorithm = "Myers-Scotton Matrix-Language Frame (T-Quote-MLF)"
-                 , diagPatches = []
-                 }
-             ]
-        _ -> []
-  | otherwise = []
-  where
-    contentToks =
-      [ t | t <- toks, tokSurface t `notElem` [",", ".", ";", ":", "!", "?", "(", ")"] ]
-    codeTokCount =
-      length [ t | t <- contentToks, tokIsCode t ]
-
-    -- Collapse coordinated code sequences (`` `A`, `B`, and `C` `` or `` `rdsh` (`rustDSH`) ``)
-    -- into a single EL archipelago so enumerations in one argument slot are not overcounted!
-    numDisjointIslands = countIslands False toks
-
-    countIslands :: Bool -> [Token] -> Int
-    countIslands _ [] = 0
-    countIslands inIsland (t : rest)
-      | tokIsCode t =
-          (if inIsland then 0 else 1) + countIslands True rest
-      | inIsland && tokLower t `elem` [",", "and", "or", "/", "(", ")"] =
-          countIslands True rest
-      | otherwise =
-          countIslands False rest
+checkMLFSaturation :: ThresholdConfig -> SectionRole -> NonEmpty Token -> [Diagnostic]
+checkMLFSaturation thresh secRole toksNE =
+  case checkMLFStatus thresh secRole toksNE of
+    MLFExemptRole {}   -> []
+    MLFTooShort {}     -> []
+    MLFWithinBudget {} -> []
+    MLFSaturated diag  -> [diag]
 
 -- | True iff `surf` exhibits formal object-language orthography \mathcal{O}_{code}:
 -- mixed/upper case, digits, underscores, hyphens, paths, dots, operators, spaces
 -- (multi-token CLI commands), 1-char variables, or reserved language literals/keywords.
-hasObjectLanguageOrthography :: Text -> Text -> Bool
+hasObjectLanguageOrthography :: Text -> Bool
 hasObjectLanguageOrthography = hasObjectLanguageOrthographyWith emptyLexiconPolicy
 
-hasObjectLanguageOrthographyWith :: LexiconPolicy -> Text -> Text -> Bool
-hasObjectLanguageOrthographyWith LexiconPolicy {..} surf low =
+-- | Policy-aware variant of 'hasObjectLanguageOrthography' honoring
+-- `[lexicon] allow_code_atoms`.
+hasObjectLanguageOrthographyWith :: LexiconPolicy -> Text -> Bool
+hasObjectLanguageOrthographyWith lexPol surf =
+  checkOrthographyWith lexPol surf (T.toCaseFold surf)
+
+checkOrthographyWith :: LexiconPolicy -> Text -> Text -> Bool
+checkOrthographyWith LexiconPolicy { lpAllowCodeAtoms } surf low =
   T.length surf <= 1
   || not (T.all isLower surf)
   || low `elem` reservedCodeAtoms
@@ -477,110 +755,153 @@ englishDeterminers =
   , "each", "every", "any", "all", "no", "its", "their", "our", "your"
   ]
 
+isKnownAdjective :: LexiconPolicy -> Text -> Bool
+isKnownAdjective lexPol low = case lookupAdjectiveWith lexPol low of
+  Just (AdjEntry {}) -> True
+  Nothing            -> False
+
+isKnownAdverb :: LexiconPolicy -> Text -> Bool
+isKnownAdverb lexPol low = case lookupAdverbWith lexPol low of
+  Just (AdvEntry {}) -> True
+  Nothing            -> False
+
+isKnownVerb :: LexiconPolicy -> Text -> Bool
+isKnownVerb lexPol lemma = case lookupVerbEntryWith lexPol lemma of
+  Just (VerbEntry {}) -> True
+  Nothing             -> False
+
+isCaseExactKnownSymbol :: Text -> SymbolTable -> Bool
+isCaseExactKnownSymbol surf symTbl = case lookupCaseExactSymbol surf symTbl of
+  Just (SymbolEntry {}) -> True
+  Nothing               -> False
+
 isPrenominalModifierWith :: LexiconPolicy -> Text -> Bool
 isPrenominalModifierWith lexPol low =
-  case lookupAdjectiveWith lexPol low of
-    Just _  -> True
-    Nothing -> low `elem` ["private", "public", "default", "active", "current", "new", "old", "main", "local", "remote", "single", "multiple"]
+  isKnownAdjective lexPol low
+  || low `elem`
+       [ "private", "public", "default", "active", "current", "new"
+       , "old", "main", "local", "remote", "single", "multiple"
+       ]
 
 isIgnorableAdverbWith :: LexiconPolicy -> Text -> Bool
 isIgnorableAdverbWith lexPol low =
-  case lookupAdverbWith lexPol low of
-    Just _  -> True
-    Nothing -> low `elem` ["also", "only", "just", "even", "still", "already", "always", "never"]
+  isKnownAdverb lexPol low
+  || low `elem` ["also", "only", "just", "even", "still", "already", "always", "never"]
 
-isAfterAliasBinder :: Maybe Token -> Bool
-isAfterAliasBinder = \case
-  Just prev -> tokLower prev `elem` ["hereafter", "called", "termed", "known as", "named"]
-  Nothing   -> False
+walkInDetPhrase :: QuoteWalkState -> Bool
+walkInDetPhrase = \case
+  WalkStart                  -> False
+  WalkAfterCode {}           -> False
+  WalkAfterProse _prev detSt -> case detSt of
+    InDetPhrase    -> True
+    NotInDetPhrase -> False
 
-isMetalinguisticPrenominal :: Maybe Token -> Bool
+hasPrevProse :: (Token -> Bool) -> QuoteWalkState -> Bool
+hasPrevProse p = \case
+  WalkStart                -> False
+  WalkAfterCode {}         -> False
+  WalkAfterProse prev _det -> p prev
+
+isAfterAliasBinder :: QuoteWalkState -> Bool
+isAfterAliasBinder =
+  hasPrevProse (\prev -> tokLower prev `elem` ["hereafter", "called", "termed", "known as", "named"])
+
+isMetalinguisticPrenominal :: RightNeighbor -> Bool
 isMetalinguisticPrenominal = \case
-  Just nxt | not (tokIsCode nxt) ->
-    singularizeNoun (tokLower nxt) `elem`
-      [ "keyword", "operator", "statement", "clause", "literal", "modifier"
-      , "attribute", "directive", "pragma", "subcommand", "command", "token"
-      , "tag", "mode", "target", "tier", "feature", "hook", "event", "method"
-      , "function", "macro", "module", "crate", "package", "plugin", "field"
-      , "property", "option", "flag", "setting", "key", "header", "verb", "noun"
-      , "word", "string", "prefix", "suffix", "value", "status", "state", "phase"
-      , "stage", "role", "kind", "variant", "branch", "channel", "profile"
-      , "backend", "frontend", "runtime", "interface", "client", "app", "service"
-      , "daemon", "script", "file", "directory", "folder", "bundle", "binary", "loop"
-      ]
-  _ -> False
+  EndOfSentence    -> False
+  PunctBoundary {} -> False
+  NextWord nxt -> case tokKind nxt of
+    TokProse ->
+      singularizeNoun (tokLower nxt) `elem`
+        [ "keyword", "operator", "statement", "clause", "literal", "modifier"
+        , "attribute", "directive", "pragma", "subcommand", "command", "token"
+        , "tag", "mode", "target", "tier", "feature", "hook", "event", "method"
+        , "function", "macro", "module", "crate", "package", "plugin", "field"
+        , "property", "option", "flag", "setting", "key", "header", "verb", "noun"
+        , "word", "string", "prefix", "suffix", "value", "status", "state", "phase"
+        , "stage", "role", "kind", "variant", "branch", "channel", "profile"
+        , "backend", "frontend", "runtime", "interface", "client", "app", "service"
+        , "daemon", "script", "file", "directory", "folder", "bundle", "binary", "loop"
+        ]
+    TokInlineCode -> False
+    TokInlineMath -> False
 
 -- | Detect active Matrix-Language functors, adverbs, prose adjectives, and
 -- finite / auxiliary-governed verbs wrapped in backticks.
 classifyQuotedFunctor
   :: LexiconPolicy
   -> SymbolTable
-  -> Maybe Token
-  -> Maybe Token
+  -> QuoteWalkState
+  -> RightNeighbor
   -> Text
   -> Text
-  -> Maybe Text
-classifyQuotedFunctor lexPol symTbl mPrev mNext surf low
+  -> Maybe QuotedFunctorKind
+classifyQuotedFunctor lexPol symTbl walkSt nextNeighbor surf low
   -- 1. Non-keyword English grammatical functors (prepositions, modals, subordinators)
   | low `elem`
       [ "the", "through", "without", "within", "between", "into", "onto", "upon"
       , "because", "although", "whereas", "unless", "however", "therefore", "moreover"
       , "must", "should", "could", "would", "might", "shall", "cannot", "never", "always"
-      ] = Just "grammatical functor"
+      ] = Just QFKGrammaticalFunctor
 
   -- 2. Speaker-oriented / manner / psychological `-ly` adverbs (`gracefully`, `seamlessly`, `eagerly`)
   | "ly" `T.isSuffixOf` low
   , T.length low > 4
-  , Just _ <- lookupAdverbWith lexPol low
-  , Nothing <- lookupCaseExactSymbol surf symTbl =
-      Just "adverb"
+  , isKnownAdverb lexPol low
+  , not (isCaseExactKnownSymbol surf symTbl) =
+      Just QFKAdverb
 
   -- 3. Evaluative / gradable / anthropomorphic prose adjectives (`robust`, `seamless`, `fast`, `smart`)
-  | Just _ <- lookupAdjectiveWith lexPol low
+  | isKnownAdjective lexPol low
   , low `notElem` ["static", "strict", "valid", "optional", "binary", "internal", "external"]
-  , Nothing <- lookupCaseExactSymbol surf symTbl =
-      Just "adjective"
+  , not (isCaseExactKnownSymbol surf symTbl) =
+      Just QFKAdjective
 
   -- 4. Inflected finite / participial verbs (`validates`, `holds`, `rejected`)
   --    when NOT a plural common noun in argument position
   | lemma /= low
-  , Just _ <- lookupVerbEntryWith lexPol lemma
-  , Nothing <- lookupCaseExactSymbol surf symTbl
-  , not (isNounObjectContext mPrev && isPlainEnglishCommonNoun (singularizeNoun low)) =
-      Just "verb"
+  , isKnownVerb lexPol lemma
+  , not (isCaseExactKnownSymbol surf symTbl)
+  , not (isNounObjectContext walkSt && isPlainEnglishCommonNoun (singularizeNoun low)) =
+      Just QFKVerb
 
   -- 5. Auxiliary- or modal-governed bare matrix verbs (`will \`validate\` the payload`,
   --    `does not \`support\` XML`)
-  | Just _ <- lookupVerbEntryWith lexPol low
-  , isAuxOrModalContext mPrev
-  , hasNominalContinuation mNext =
-      Just "verb"
+  | isKnownVerb lexPol low
+  , isAuxOrModalContext walkSt
+  , hasNominalContinuation nextNeighbor =
+      Just QFKVerb
 
   | otherwise = Nothing
   where
     lemma = lemmatizeVerb low
 
-    isAuxOrModalContext = \case
-      Just p -> tokLower p `elem`
-        [ "will", "can", "could", "must", "should", "may", "might", "would", "shall"
-        , "do", "does", "did", "not", "never", "to"
-        ]
-      Nothing -> False
+    isAuxOrModalContext :: QuoteWalkState -> Bool
+    isAuxOrModalContext =
+      hasPrevProse
+        (\p ->
+           tokLower p `elem`
+             [ "will", "can", "could", "must", "should", "may", "might", "would", "shall"
+             , "do", "does", "did", "not", "never", "to"
+             ])
 
+    hasNominalContinuation :: RightNeighbor -> Bool
     hasNominalContinuation = \case
-      Just n ->
+      EndOfSentence    -> False
+      PunctBoundary {} -> False
+      NextWord n ->
         tokIsCode n
         || tokLower n `elem` englishDeterminers
         || isPrenominalModifierWith lexPol (tokLower n)
         || isPlainEnglishCommonNoun (singularizeNoun (tokLower n))
-      Nothing -> False
 
-    isNounObjectContext = \case
-      Just p ->
-        tokLower p `elem` englishDeterminers
-        || tokLower p `elem` ["of", "in", "on", "for", "with", "from", "to", "into", "via", "by", "without"]
-        || (case lookupVerbEntryWith lexPol (lemmatizeVerb (tokLower p)) of Just _ -> True; Nothing -> False)
-      Nothing -> False
+    isNounObjectContext :: QuoteWalkState -> Bool
+    isNounObjectContext =
+      hasPrevProse
+        (\p ->
+           tokLower p `elem` englishDeterminers
+           || tokLower p `elem` ["of", "in", "on", "for", "with", "from", "to", "into", "via", "by", "without"]
+           || isKnownVerb lexPol (lemmatizeVerb (tokLower p)))
 
 -- | Plain-English common nouns in our CS domain ontology (excluding language
 -- keywords/types like `struct`, `int`, `option`, `config`, `flag`, `key`, `value`, `code`).
@@ -593,7 +914,7 @@ isPlainEnglishCommonNoun sing =
     , "grpc", "utf-8", "tls", "sql", "status", "bus", "alias"
     ]
   && (case lookupStdPrimitive sing of
-        Just _  -> True
+        Just {} -> True
         Nothing -> sing `elem`
           [ "system", "network", "application", "program", "workflow"
           , "architecture", "state", "result", "event", "job", "session"

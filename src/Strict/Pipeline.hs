@@ -1,8 +1,16 @@
+{-# LANGUAGE DataKinds, GADTs, KindSignatures, NamedFieldPuns #-}
+
 -- | End-to-end static analysis orchestrator, inline suppression directive
 -- evaluator, rule policy enforcer, and multi-algorithm comparative evaluation
 -- harness for STRICT.
 module Strict.Pipeline
-  ( ParserChoice (..)
+  ( NonEmptySymbolTable (..)
+  , SignatureCheckError (..)
+  , renderSignatureCheckError
+  , validateSymbolTable
+  , PipelineError (..)
+  , renderPipelineError
+  , ParserChoice (..)
   , DiscourseChoice (..)
   , StructureChoice (..)
   , PipelineConfig (..)
@@ -10,44 +18,176 @@ module Strict.Pipeline
   , SectionAnalysis (..)
   , FileReport (..)
   , ComparisonSummary (..)
+  , SectionCompareRow (..)
+  , PendingSegmentStart (..)
+  , splitSegmentSteps
+  , DirectiveId (..)
+  , DirectiveIssue (..)
+  , ClosedCodeRange (..)
+  , OpenCodeRange (..)
+  , BlockAutomatonState (..)
+  , IndexedDirective (..)
+  , DirectiveEvalResult (..)
+  , DirectivePhase (..)
+  , DirectiveTable (..)
+  , HeadingRoleFrame (..)
+  , assignEffectiveRoles
+  , applyInlineDirectives
+  , applyInlineDirectivesDetailed
+  , analyzeSignedDocument
+  , analyzeDocumentChecked
   , analyzeDocument
+  , compareAlgorithmsOnDocChecked
   , compareAlgorithmsOnDoc
   , renderComparisonReport
   , renderTypeDump
   ) where
 
 import Data.List (nubBy, sortOn)
+import qualified Data.List as L
+import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.List.NonEmpty as NE
+import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import Strict.Config
+  ( RulePolicy
+  , SectionPolicy (..)
+  , StrictConfig (..)
+  , applyRulePolicy
+  , defaultStrictConfig
+  , defaultThresholdConfig
+  , emptyLexiconPolicy
+  , isRuleForbidden
+  )
 import Strict.Discourse.CenteringQUD
+  ( DiscourseResult (..)
+  , SegmentStep (..)
+  , SentenceTrace (..)
+  , analyzeSectionDiscourse
+  , analyzeSectionDiscourseWith
+  )
 import Strict.Discourse.EntityGrid
-import Strict.Env.SymbolTable
+  ( EntityGridResult (..)
+  , analyzeEntityGridSegmented
+  , renderEntityGridTable
+  )
+import Strict.Env.SymbolTable (SymbolEntry (..), SymbolTable (..))
 import Strict.Lexicon.Supertagger
+  ( SegmentBoundary (..)
+  , SegmentedSentence (..)
+  , Token (..)
+  , supertagSentence
+  , tokenizeProseSegments
+  )
 import Strict.Markdown.CommonMark
   ( DirectiveScope (..)
+  , MarkdownParseError (..)
   , ParsedMarkdown (..)
   , ParsedSection (..)
   , SuppressionDirective (..)
   , parseCommonMarkDocument
+  , psecLevel
+  , psecTitle
+  , psecTitleSpan
+  , renderMarkdownParseError
   )
-import Strict.Pragmatics.Informativeness
-import Strict.Semantics.LogicalForm
+import Strict.Pragmatics.Informativeness (checkSentenceInformativeness)
+import Strict.Semantics.LogicalForm (SentenceLF, sentenceSemSig)
 import Strict.Semantics.Sort (unSymbolId)
-import Strict.Syntax.CCG
+import Strict.Structure.SectionTree
+  ( RawSection (..)
+  , SectionRole (..)
+  , SiblingPairMetric (..)
+  , StructureResult (..)
+  , StructureStats (..)
+  , analyzeStructureJSD
+  , analyzeStructureJSDWith
+  , analyzeStructureJaccardGini
+  , analyzeStructureJaccardGiniWith
+  , buildSectionTree
+  , classifyHeadingRole
+  , renderSectionRole
+  )
+import Strict.Syntax.CCG (Deriv (..), renderCat)
 import Strict.Syntax.ChartNF
+  ( ChartStats (..)
+  , ParseOutcome (..)
+  , parseSentenceChartNF
+  , parseSentenceChartNFWith
+  , poPrimaryLF
+  )
 import Strict.Syntax.Quotation (analyzeAndUnwrapSentenceQuotesWith)
 import Strict.Syntax.ShiftReduce
-import Strict.Structure.SectionTree
+  ( BeamWidth
+  , SROutcome (..)
+  , SRStats (..)
+  , beamWidth1
+  , beamWidth16
+  , parseSentenceShiftReduce
+  , parseSentenceShiftReduceWith
+  , sroPrimaryLF
+  )
 import Strict.Types.Span
+  ( Diagnostic (..)
+  , LintCode (..)
+  , LintSelectorError
+  , Pos (..)
+  , Severity (..)
+  , Span (..)
+  , allLintCodes
+  , dummySpan
+  , lintCodeTag
+  , parseLintSelector
+  , renderLintSelectorError
+  )
+
+-- | Proof-carrying wrapper witnessing a non-empty exogenous symbol table.
+newtype NonEmptySymbolTable = NonEmptySymbolTable
+  { unNonEmptySymbolTable :: SymbolTable
+  }
+  deriving stock (Eq, Show)
+
+-- | Failure raised when the exogenous repository signature \Gamma_ext is empty.
+data SignatureCheckError
+  = EmptyExogenousSignature !FilePath
+  deriving stock (Eq, Show)
+
+-- | Render a 'SignatureCheckError' into human-readable text.
+renderSignatureCheckError :: SignatureCheckError -> Text
+renderSignatureCheckError = \case
+  EmptyExogenousSignature fp ->
+    "Empty exogenous signature \\Gamma_ext for \"" <> T.pack fp
+    <> "\": no source declarations or `strict.toml` found"
+
+-- | Validate that an exogenous 'SymbolTable' is non-empty prior to linting.
+validateSymbolTable
+  :: FilePath
+  -> SymbolTable
+  -> Either SignatureCheckError NonEmptySymbolTable
+validateSymbolTable fp symTbl
+  | Map.null (stByExact symTbl) = Left (EmptyExogenousSignature fp)
+  | otherwise                   = Right (NonEmptySymbolTable symTbl)
+
+-- | Explicit sum of pre-analysis pipeline failures.
+data PipelineError
+  = PipeEmptySignature !SignatureCheckError
+  | PipeMarkdownError !MarkdownParseError
+  deriving stock (Eq, Show)
+
+-- | Render a 'PipelineError' into human-readable text.
+renderPipelineError :: PipelineError -> Text
+renderPipelineError = \case
+  PipeEmptySignature sigErr -> renderSignatureCheckError sigErr
+  PipeMarkdownError mdErr   -> renderMarkdownParseError mdErr
 
 data ParserChoice
   = UseChartNF
-  | UseShiftReduce !Int -- ^ Beam width (e.g. 1 for deterministic greedy, 16 for beam)
+  | UseShiftReduce !BeamWidth -- ^ Positive Shift-Reduce agenda beam width (e.g. 'beamWidth1', 'beamWidth16')
   deriving stock (Eq, Show)
 
 data DiscourseChoice
@@ -84,7 +224,7 @@ defaultPipelineConfig = PipelineConfig
 
 data SectionAnalysis = SectionAnalysis
   { saRawSection   :: !RawSection
-  , saTokenStreams :: ![[Token]]
+  , saTokenStreams :: ![NonEmpty Token]
   , saSentences    :: ![SentenceLF]
   , saChartStats   :: ![ChartStats]
   , saSRStats      :: ![SRStats]
@@ -123,139 +263,249 @@ data ComparisonSummary = ComparisonSummary
   }
   deriving stock (Eq, Show)
 
+-- | Named per-section comparative telemetry row.
+data SectionCompareRow = SectionCompareRow
+  { scrRawSection   :: !RawSection
+  , scrTokenStreams :: ![NonEmpty Token]
+  , scrChartOuts    :: ![ParseOutcome]
+  , scrSR1Outs      :: ![SROutcome]
+  , scrSR16Outs     :: ![SROutcome]
+  , scrSentences    :: ![SentenceLF]
+  , scrCentering    :: !DiscourseResult
+  , scrEntityGrid   :: !EntityGridResult
+  }
+  deriving stock (Eq, Show)
+
+-- | Unwrapped sentence tokens paired with their segment boundary and quotation diagnostics.
+data UnwrappedSentence = UnwrappedSentence
+  { usBoundary   :: !SegmentBoundary
+  , usTokens     :: !(NonEmpty Token)
+  , usQuoteDiags :: ![Diagnostic]
+  }
+  deriving stock (Eq, Show)
+
+-- | Latch tracking whether an unparsed sentence opened a new discourse segment
+-- that the next successfully parsed sentence in that segment must inherit.
+data PendingSegmentStart
+  = NoPendingStart
+  | PendingStart
+  deriving stock (Eq, Show)
+
+data StepBuildState = StepBuildState
+  { sbsLatch    :: !PendingSegmentStart
+  , sbsStepsRev :: ![SegmentStep]
+  }
+  deriving stock (Eq, Show)
+
+data SplitSegState
+  = SplitEmpty
+  | SplitBuilding !(NonEmpty SentenceLF) ![NonEmpty SentenceLF]
+  deriving stock (Eq, Show)
+
+buildSegmentSteps :: [(SegmentBoundary, Maybe SentenceLF)] -> [SegmentStep]
+buildSegmentSteps = reverse . sbsStepsRev . L.foldl' step (StepBuildState NoPendingStart [])
+  where
+    step :: StepBuildState -> (SegmentBoundary, Maybe SentenceLF) -> StepBuildState
+    step StepBuildState { sbsLatch, sbsStepsRev } (bnd, mLF) =
+      let nextLatch = case bnd of
+            SegmentStart        -> PendingStart
+            SegmentContinuation -> sbsLatch
+      in case mLF of
+           Nothing -> StepBuildState nextLatch sbsStepsRev
+           Just lf -> case nextLatch of
+             PendingStart ->
+               StepBuildState NoPendingStart (StepStartSegment lf : sbsStepsRev)
+             NoPendingStart ->
+               StepBuildState NoPendingStart (StepContinueSegment lf : sbsStepsRev)
+
+segmentStepLF :: SegmentStep -> SentenceLF
+segmentStepLF = \case
+  StepStartSegment lf    -> lf
+  StepContinueSegment lf -> lf
+
+-- | Partition sequential 'SegmentStep's into contiguous 'NonEmpty SentenceLF'
+-- discourse segments for Barzilay-Lapata Entity Grid analysis.
+splitSegmentSteps :: [SegmentStep] -> [NonEmpty SentenceLF]
+splitSegmentSteps steps =
+  case L.foldl' step SplitEmpty steps of
+    SplitEmpty -> []
+    SplitBuilding curRev doneRev ->
+      reverse (NE.reverse curRev : doneRev)
+  where
+    step :: SplitSegState -> SegmentStep -> SplitSegState
+    step acc segStep = case segStep of
+      StepStartSegment s -> case acc of
+        SplitEmpty ->
+          SplitBuilding (s :| []) []
+        SplitBuilding curRev doneRev ->
+          SplitBuilding (s :| []) (NE.reverse curRev : doneRev)
+      StepContinueSegment s -> case acc of
+        SplitEmpty ->
+          SplitBuilding (s :| []) []
+        SplitBuilding curRev doneRev ->
+          SplitBuilding (NE.cons s curRev) doneRev
+
+emptyStructureResult :: StructureResult
+emptyStructureResult =
+  StructureResult [] (StructureStats 0 [] [] 0.0 1.0 0.0 1.0 [])
+
+emptyFailureReport :: FilePath -> Int -> [Diagnostic] -> FileReport
+emptyFailureReport fp symCount diags = FileReport
+  { frFilePath         = fp
+  , frSymbolCount      = symCount
+  , frSections         = []
+  , frStructure        = emptyStructureResult
+  , frDiagnostics      = diags
+  , frUnusedDirectives = []
+  }
+
+mkCommonMarkSyntaxDiag :: MarkdownParseError -> Diagnostic
+mkCommonMarkSyntaxDiag mdErr =
+  let fp = case mdErr of
+        CommonMarkSyntaxError errFp _msg -> errFp
+  in Diagnostic
+       { diagCode        = E101_QuotationalAbuse
+       , diagSeverity    = SevError
+       , diagSpan        = dummySpan fp
+       , diagHeadline    = "CommonMark syntax error while parsing Markdown document"
+       , diagExplanation = renderMarkdownParseError mdErr
+       , diagAlgorithm   = "CommonMark Tagless-Final Parser"
+       , diagPatches     = []
+       }
+
 -- | Execute the full STRICT type-checking & static-analysis pipeline on a
--- Markdown or plain-text document under base repository symbol table \Gamma_0
--- and project 'StrictConfig'.
-analyzeDocument
+-- validated non-empty exogenous symbol table, returning 'Left' on CommonMark
+-- syntax failure.
+analyzeSignedDocument
   :: PipelineConfig
-  -> SymbolTable
+  -> NonEmptySymbolTable
   -> FilePath
   -> Text
-  -> FileReport
-analyzeDocument PipelineConfig {..} symTbl fp docText
-  | Map.null (stByExact symTbl) =
-      let emptySigDiag = Diagnostic
-            { diagCode = E000_EmptySignature
-            , diagSeverity = SevError
-            , diagSpan = dummySpan fp
-            , diagHeadline =
-                "Empty exogenous signature \\Gamma_ext: no source declarations or `strict.toml` found"
-            , diagExplanation =
-                "Rule T-SigNonEmpty forbids type-checking prose under an empty closed-world "
-                <> "signature \\Gamma_ext = \\emptyset (and inline Markdown `code` spans are "
-                <> "never trusted as self-declarations). Point `--repo` at a codebase or run "
-                <> "`strict init` to generate a `strict.toml` manifest."
-            , diagAlgorithm = "Exogenous Signature Guard (T-SigNonEmpty)"
-            , diagPatches = []
-            }
-          emptyStats = StructureStats 0 [] [] 0.0 1.0 0.0 1.0 []
-          finalDiags = applyRulePolicy (scRules pcStrictConfig) [emptySigDiag]
-      in FileReport
-           { frFilePath         = fp
-           , frSymbolCount      = 0
-           , frSections         = []
-           , frStructure        = StructureResult [] emptyStats
-           , frDiagnostics      = finalDiags
-           , frUnusedDirectives = []
-           }
-  | otherwise =
-      let cfg         = pcStrictConfig
-          thresh      = scThresholds cfg
-          rulePol     = scRules cfg
-          pm          = parseCommonMarkDocument fp docText
-          rawSections =
-            [ RawSection (psecLevel ps) (psecTitle ps) (psecTitleSpan ps) (psecSegments ps)
-            | ps <- pmSections pm
-            , not (shouldIgnoreSection (scSections cfg) (psecTitle ps))
-            ]
-          roledSecs   = assignEffectiveRoles rawSections
-          secAnalyses = map (uncurry (analyzeOneSection cfg tblWithSelf)) roledSecs
+  -> Either MarkdownParseError FileReport
+analyzeSignedDocument
+  PipelineConfig
+    { pcParser
+    , pcDiscourse
+    , pcStructure
+    , pcMeasureRawCKY
+    , pcStrictConfig
+    , pcReportUnusedDirectives
+    }
+  (NonEmptySymbolTable symTbl)
+  fp
+  docText = do
+    pm <- parseCommonMarkDocument fp docText
+    let thresh  = scThresholds pcStrictConfig
+        rulePol = scRules pcStrictConfig
+        secPol  = scSections pcStrictConfig
+        rawSections =
+          [ RawSection
+              { rsLevel     = psecLevel ps
+              , rsTitle     = psecTitle ps
+              , rsTitleSpan = psecTitleSpan ps
+              , rsSegments  = psecSegments ps
+              }
+          | ps <- pmSections pm
+          , not (shouldIgnoreSection secPol (psecTitle ps))
+          ]
+        roledSecs   = assignEffectiveRoles rawSections
+        secAnalyses = map (uncurry (analyzeOneSection pcStrictConfig symTbl)) roledSecs
 
-          treeInputs =
-            [ ( saRawSection sa
-              , (saSentences sa, sum (map length (saTokenStreams sa)))
-              )
-            | sa <- secAnalyses
-            ]
-          secTree = buildSectionTree fp treeInputs
-          structRes = case pcStructure of
-            UseJaccardGini -> analyzeStructureJaccardGiniWith thresh secTree
-            UseSortalJSD   -> analyzeStructureJSDWith thresh secTree
-            UseHybridStructure ->
-              let r1 = analyzeStructureJaccardGiniWith thresh secTree
-                  r2 = analyzeStructureJSDWith thresh secTree
-              in r1 { srDiagnostics = dedupDiags (srDiagnostics r1 <> srDiagnostics r2) }
+        treeInputs =
+          [ ( saRawSection sa
+            , (saSentences sa, sum (map NE.length (saTokenStreams sa)))
+            )
+          | sa <- secAnalyses
+          ]
+        secTree = buildSectionTree fp treeInputs
+        structRes = case pcStructure of
+          UseJaccardGini -> analyzeStructureJaccardGiniWith thresh secTree
+          UseSortalJSD   -> analyzeStructureJSDWith thresh secTree
+          UseHybridStructure ->
+            let r1 = analyzeStructureJaccardGiniWith thresh secTree
+                r2 = analyzeStructureJSDWith thresh secTree
+            in r1 { srDiagnostics = dedupDiags (srDiagnostics r1 <> srDiagnostics r2) }
 
-          rawDiags =
-            dedupDiags
-              $ concatMap saDiagnostics secAnalyses
-              <> srDiagnostics structRes
+        rawDiags =
+          dedupDiags
+            $ concatMap saDiagnostics secAnalyses
+            <> srDiagnostics structRes
 
-          (suppressedDiags, unusedDirs, badDirDiags) =
-            applyInlineDirectives rulePol (pmDirectives pm) rawDiags
+        DirectiveEvalResult
+          { derKeptDiagnostics
+          , derUnused
+          , derSelectorDiags
+          } = applyInlineDirectivesDetailed rulePol (pmDirectives pm) rawDiags
 
-          policiedDiags = applyRulePolicy rulePol suppressedDiags
-          unusedDiags   =
-            if pcReportUnusedDirectives
-              then map mkUnusedDirectiveDiag unusedDirs
-              else []
-          finalDiags =
-            sortOn (\d -> (spanStart (diagSpan d), diagCode d))
-              (policiedDiags <> badDirDiags <> unusedDiags)
-      in FileReport
-           { frFilePath         = fp
-           , frSymbolCount      = Map.size (stByExact symTbl)
-           , frSections         = secAnalyses
-           , frStructure        = structRes
-           , frDiagnostics      = finalDiags
-           , frUnusedDirectives = unusedDirs
-           }
+        policiedDiags = applyRulePolicy rulePol derKeptDiagnostics
+        unusedDiags   =
+          if pcReportUnusedDirectives
+            then map mkUnusedDirectiveDiag derUnused
+            else []
+        finalDiags =
+          sortOn (\d -> (spanStart (diagSpan d), diagCode d))
+            (policiedDiags <> derSelectorDiags <> unusedDiags)
+    Right FileReport
+      { frFilePath         = fp
+      , frSymbolCount      = Map.size (stByExact symTbl)
+      , frSections         = secAnalyses
+      , frStructure        = structRes
+      , frDiagnostics      = finalDiags
+      , frUnusedDirectives = derUnused
+      }
   where
-    tblWithSelf = symTbl
-
     shouldIgnoreSection :: SectionPolicy -> Text -> Bool
-    shouldIgnoreSection SectionPolicy {..} title =
+    shouldIgnoreSection SectionPolicy { spIgnoreHeadings } title =
       let low = T.toCaseFold (T.strip title)
       in Set.member low spIgnoreHeadings
 
     analyzeOneSection :: StrictConfig -> SymbolTable -> SectionRole -> RawSection -> SectionAnalysis
-    analyzeOneSection cfg tbl secRole rs@RawSection {..} =
+    analyzeOneSection cfg tbl secRole rs@RawSection { rsTitle, rsSegments } =
       let lexPol = scLexicon cfg
           secPol = scSections cfg
           thresh = scThresholds cfg
-          rawSegStreams = tokenizeProseSegments rsSegments
-          unwrappedPairs =
-            [ let (toks', qDiags) = analyzeAndUnwrapSentenceQuotesWith thresh lexPol tbl secRole toks0
-              in ((isNewSeg, toks'), qDiags)
-            | (isNewSeg, toks0) <- rawSegStreams
+          rawSegSents = tokenizeProseSegments rsSegments
+          unwrappedSents =
+            [ UnwrappedSentence
+                { usBoundary   = ssBoundary
+                , usTokens     = toks'
+                , usQuoteDiags = qDiags
+                }
+            | SegmentedSentence { ssBoundary, ssTokens } <- rawSegSents
+            , let (toks', qDiags) =
+                    analyzeAndUnwrapSentenceQuotesWith thresh lexPol tbl secRole ssTokens
             ]
-          segTokStreams = map fst unwrappedPairs
-          quoteDiags    = concatMap snd unwrappedPairs
-          tokStreams    = map snd segTokStreams
+          quoteDiags    = concatMap usQuoteDiags unwrappedSents
+          tokStreams    = map usTokens unwrappedSents
           chartOutcomes = map (parseSentenceChartNFWith lexPol tbl pcMeasureRawCKY) tokStreams
           srOutcomes = case pcParser of
             UseShiftReduce bw -> map (parseSentenceShiftReduceWith lexPol tbl bw) tokStreams
             UseChartNF        -> []
 
-          (segSents, syntaxDiags) = case pcParser of
+          (rawBoundLFs, syntaxDiags) = case pcParser of
             UseChartNF ->
-              ( [ (isNewSeg, lf)
-                | ((isNewSeg, _), co) <- zip segTokStreams chartOutcomes
-                , Just lf <- [poPrimaryLF co]
+              ( [ (usBoundary us, poPrimaryLF co)
+                | (us, co) <- zip unwrappedSents chartOutcomes
                 ]
               , quoteDiags <> concatMap poDiagnostics chartOutcomes
               )
-            UseShiftReduce _ ->
-              let pickSent ((isNewSeg, _), (co, sro)) = case sroPrimaryLF sro of
-                    Just lf -> (Just (isNewSeg, lf), sroDiagnostics sro)
-                    Nothing -> (fmap (isNewSeg,) (poPrimaryLF co), poDiagnostics co)
-                  picked = zipWith (curry pickSent) segTokStreams (zip chartOutcomes srOutcomes)
-              in (mapMaybe fst picked, quoteDiags <> concatMap snd picked)
+            UseShiftReduce {} ->
+              let pickSent UnwrappedSentence { usBoundary } (co, sro) = case sroPrimaryLF sro of
+                    Just lf -> ((usBoundary, Just lf), sroDiagnostics sro)
+                    Nothing -> ((usBoundary, poPrimaryLF co), poDiagnostics co)
+                  picked = zipWith pickSent unwrappedSents (zip chartOutcomes srOutcomes)
+              in (map fst picked, quoteDiags <> concatMap snd picked)
 
-          parsedSents = map snd segSents
+          segSteps    = buildSegmentSteps rawBoundLFs
+          parsedSents = map segmentStepLF segSteps
           infoDiags   = concatMap (checkSentenceInformativeness tbl) parsedSents
-          centRes     = analyzeSectionDiscourseWith secPol tbl rsTitle segSents
-          gridRes     = analyzeEntityGridSegmented tbl (drBoundMetaphors centRes) fp segSents
+          centRes     = analyzeSectionDiscourseWith secPol tbl rsTitle segSteps
+          gridRes     =
+            analyzeEntityGridSegmented
+              tbl
+              (drBoundMetaphors centRes)
+              fp
+              (splitSegmentSteps segSteps)
 
           discDiags = case pcDiscourse of
             UseCenteringQUD    -> drDiagnostics centRes
@@ -272,8 +522,129 @@ analyzeDocument PipelineConfig {..} symTbl fp docText
            , saDiagnostics  = dedupDiags (syntaxDiags <> infoDiags <> discDiags)
            }
 
+-- | Validate the exogenous symbol table and execute the full STRICT pipeline,
+-- surfacing signature and CommonMark failures explicitly via 'PipelineError'.
+analyzeDocumentChecked
+  :: PipelineConfig
+  -> SymbolTable
+  -> FilePath
+  -> Text
+  -> Either PipelineError FileReport
+analyzeDocumentChecked pipeCfg symTbl fp docText = do
+  signedTbl <- either (Left . PipeEmptySignature) Right (validateSymbolTable fp symTbl)
+  either (Left . PipeMarkdownError) Right (analyzeSignedDocument pipeCfg signedTbl fp docText)
+
+-- | Execute the full STRICT type-checking & static-analysis pipeline on a
+-- Markdown or plain-text document under base repository symbol table \Gamma_0
+-- and project 'StrictConfig'.
+analyzeDocument
+  :: PipelineConfig
+  -> SymbolTable
+  -> FilePath
+  -> Text
+  -> FileReport
+analyzeDocument pipeCfg@PipelineConfig { pcStrictConfig } symTbl fp docText =
+  let rulePol = scRules pcStrictConfig
+  in case validateSymbolTable fp symTbl of
+       Left (EmptyExogenousSignature errFp) ->
+         let emptySigDiag = Diagnostic
+               { diagCode = E000_EmptySignature
+               , diagSeverity = SevError
+               , diagSpan = dummySpan errFp
+               , diagHeadline =
+                   "Empty exogenous signature \\Gamma_ext: no source declarations or `strict.toml` found"
+               , diagExplanation =
+                   "Rule T-SigNonEmpty forbids type-checking prose under an empty closed-world "
+                   <> "signature \\Gamma_ext = \\emptyset (and inline Markdown `code` spans are "
+                   <> "never trusted as self-declarations). Point `--repo` at a codebase or run "
+                   <> "`strict init` to generate a `strict.toml` manifest."
+               , diagAlgorithm = "Exogenous Signature Guard (T-SigNonEmpty)"
+               , diagPatches = []
+               }
+         in emptyFailureReport errFp 0 (applyRulePolicy rulePol [emptySigDiag])
+       Right signedTbl ->
+         case analyzeSignedDocument pipeCfg signedTbl fp docText of
+           Right rep -> rep
+           Left mdErr ->
+             emptyFailureReport
+               fp
+               (Map.size (stByExact symTbl))
+               (applyRulePolicy rulePol [mkCommonMarkSyntaxDiag mdErr])
+
 dedupDiags :: [Diagnostic] -> [Diagnostic]
 dedupDiags = nubBy (\a b -> diagCode a == diagCode b && diagSpan a == diagSpan b)
+
+-- | Unique index assigned to each validated inline suppression directive.
+newtype DirectiveId = DirectiveId { unDirectiveId :: Int }
+  deriving stock (Eq, Ord, Show)
+
+-- | Structural, selector, or pairing issues discovered while compiling inline
+-- Markdown suppression directives.
+data DirectiveIssue
+  = DirInvalidSelector !Span !LintSelectorError
+  | DirUnmatchedEnable !SuppressionDirective
+  | DirUnclosedDisable !SuppressionDirective
+  deriving stock (Eq, Show)
+
+-- | Bounded line range `[ccrStartLine .. ccrEndLine]` closed by a matching
+-- `<!-- strict-enable -->` directive for a single 'LintCode'.
+data ClosedCodeRange = ClosedCodeRange
+  { ccrDirId     :: !DirectiveId
+  , ccrCode      :: !LintCode
+  , ccrStartLine :: !Int
+  , ccrEndLine   :: !Int
+  }
+  deriving stock (Eq, Show)
+
+-- | Unclosed `<!-- strict-disable -->` range extending from `ocrStartLine` to
+-- EOF for a single 'LintCode'.
+data OpenCodeRange = OpenCodeRange
+  { ocrDirId     :: !DirectiveId
+  , ocrCode      :: !LintCode
+  , ocrStartLine :: !Int
+  }
+  deriving stock (Eq, Show)
+
+-- | Per-code LIFO block stack state constructed before matching diagnostics.
+data BlockAutomatonState = BlockAutomatonState
+  { basOpenByCode :: !(Map LintCode [(DirectiveId, Int)])
+  , basClosed     :: ![ClosedCodeRange]
+  , basIssues     :: ![DirectiveIssue]
+  }
+  deriving stock (Eq, Show)
+
+-- | Validated directive paired with its unique 'DirectiveId' and expanded 'LintCode' set.
+data IndexedDirective = IndexedDirective
+  { idDirId     :: !DirectiveId
+  , idDirective :: !SuppressionDirective
+  , idCodes     :: !(Set LintCode)
+  }
+  deriving stock (Eq, Show)
+
+-- | Full structured result of evaluating inline suppression directives.
+data DirectiveEvalResult = DirectiveEvalResult
+  { derKeptDiagnostics :: ![Diagnostic]
+  , derUnused          :: ![SuppressionDirective]
+  , derSelectorDiags   :: ![Diagnostic]
+  , derIssues          :: ![DirectiveIssue]
+  }
+  deriving stock (Eq, Show)
+
+-- | Type-level phase of the block-range automaton ensuring open disable stacks
+-- are sealed before evaluating diagnostics.
+data DirectivePhase
+  = PhaseBuilding
+  | PhaseSealed
+  deriving stock (Eq, Ord, Show)
+
+-- | Phase-indexed container for compiled inline block-suppression tables.
+data DirectiveTable (p :: DirectivePhase) where
+  BuildingTable :: !BlockAutomatonState -> DirectiveTable 'PhaseBuilding
+  SealedTable
+    :: !(Map LintCode [ClosedCodeRange])
+    -> !(Map LintCode [OpenCodeRange])
+    -> ![DirectiveIssue]
+    -> DirectiveTable 'PhaseSealed
 
 -- | Evaluate inline Markdown `<!-- strict-disable* -->` pragmas against raw
 -- diagnostics while refusing suppression on rules set to `LevelForbid`.
@@ -282,105 +653,260 @@ applyInlineDirectives
   -> [SuppressionDirective]
   -> [Diagnostic]
   -> ([Diagnostic], [SuppressionDirective], [Diagnostic])
-applyInlineDirectives _ [] diags = (diags, [], [])
 applyInlineDirectives rulePol directives diags =
-  let (parsedDirs, badDirDiags) = partitionValidDirectives directives
-      indexedDirs = zip [0 :: Int ..] parsedDirs
-      (blockRanges, _open) = buildBlockRanges indexedDirs
-      (keptRev, usedIndices) = foldl (evalOne indexedDirs blockRanges) ([], Set.empty) diags
-      unused =
-        [ sd
-        | (idx, (sd, _)) <- indexedDirs
-        , sdScope sd /= DirEnableBlock
-        , idx `Set.notMember` usedIndices
+  let DirectiveEvalResult
+        { derKeptDiagnostics
+        , derUnused
+        , derSelectorDiags
+        } = applyInlineDirectivesDetailed rulePol directives diags
+  in (derKeptDiagnostics, derUnused, derSelectorDiags)
+
+-- | Evaluate inline Markdown suppression directives and return all structured
+-- directive issues alongside kept, unused, and selector-error diagnostics.
+applyInlineDirectivesDetailed
+  :: RulePolicy
+  -> [SuppressionDirective]
+  -> [Diagnostic]
+  -> DirectiveEvalResult
+applyInlineDirectivesDetailed _rulePol [] diags =
+  DirectiveEvalResult
+    { derKeptDiagnostics = diags
+    , derUnused          = []
+    , derSelectorDiags   = []
+    , derIssues          = []
+    }
+applyInlineDirectivesDetailed rulePol directives diags =
+  let (parsedDirs, badDirDiags, selectorIssues) = partitionValidDirectives directives
+      indexedDirs =
+        [ IndexedDirective
+            { idDirId     = DirectiveId idx
+            , idDirective = sd
+            , idCodes     = codes
+            }
+        | (idx, (sd, codes)) <- zip [0 :: Int ..] parsedDirs
         ]
-  in (reverse keptRev, unused, badDirDiags)
+      sealedTable = sealDirectiveTable indexedDirs (buildDirectiveTable indexedDirs)
+      (keptRev, usedDirIds) =
+        L.foldl' (evalOne indexedDirs sealedTable) ([], Set.empty) diags
+      unused =
+        [ idDirective dir
+        | dir <- indexedDirs
+        , not (isEnableDirective (sdScope (idDirective dir)))
+        , Set.notMember (idDirId dir) usedDirIds
+        ]
+      automatonIssues = case sealedTable of
+        SealedTable _closedMap _openMap issues -> issues
+  in DirectiveEvalResult
+       { derKeptDiagnostics = reverse keptRev
+       , derUnused          = unused
+       , derSelectorDiags   = badDirDiags
+       , derIssues          = selectorIssues <> automatonIssues
+       }
   where
-    partitionValidDirectives :: [SuppressionDirective] -> ([(SuppressionDirective, Set LintCode)], [Diagnostic])
-    partitionValidDirectives = foldr step ([], [])
+    partitionValidDirectives
+      :: [SuppressionDirective]
+      -> ([(SuppressionDirective, Set LintCode)], [Diagnostic], [DirectiveIssue])
+    partitionValidDirectives = foldr step ([], [], [])
       where
-        step sd (okAcc, errAcc) =
+        step sd (okAcc, errAcc, issueAcc) =
           if null (sdSelectors sd)
-            then ((sd, Set.fromList allLintCodes) : okAcc, errAcc)
+            then ((sd, Set.fromList allLintCodes) : okAcc, errAcc, issueAcc)
             else case mapM parseLintSelector (sdSelectors sd) of
-              Right groups -> ((sd, Set.fromList (concat groups)) : okAcc, errAcc)
-              Left errMsg  ->
+              Right groupsNE ->
+                ((sd, Set.fromList (concatMap NE.toList groupsNE)) : okAcc, errAcc, issueAcc)
+              Left selErr ->
                 let badDiag = Diagnostic
                       { diagCode        = E101_QuotationalAbuse
                       , diagSeverity    = SevWarning
                       , diagSpan        = sdSpan sd
                       , diagHeadline    = "Invalid rule selector in inline suppression directive"
-                      , diagExplanation = errMsg
+                      , diagExplanation = renderLintSelectorError selErr
                       , diagAlgorithm   = "Inline Directive Parser"
                       , diagPatches     = []
                       }
-                in (okAcc, badDiag : errAcc)
+                in ( okAcc
+                   , badDiag : errAcc
+                   , DirInvalidSelector (sdSpan sd) selErr : issueAcc
+                   )
 
-    buildBlockRanges :: [(Int, (SuppressionDirective, Set LintCode))] -> ([(Int, Int, Int, Set LintCode)], [(Int, Int, Set LintCode)])
-    buildBlockRanges = foldl step ([], [])
+    buildDirectiveTable :: [IndexedDirective] -> DirectiveTable 'PhaseBuilding
+    buildDirectiveTable =
+      BuildingTable . L.foldl' stepBlock initState
       where
-        step (done, openBlocks) (idx, (sd, codes)) = case sdScope sd of
-          DirDisableBlock -> (done, (idx, sdLine sd, codes) : openBlocks)
-          DirEnableBlock ->
-            let (matched, stillOpen) = break (\(_, _, c) -> not (Set.null (Set.intersection c codes))) openBlocks
-            in case stillOpen of
-                 ((startIdx, startLn, startCodes) : restOpen) ->
-                   ((startIdx, startLn, sdLine sd, startCodes) : done, reverse matched <> restOpen)
-                 [] -> (done, openBlocks)
-          _ -> (done, openBlocks)
+        initState = BlockAutomatonState
+          { basOpenByCode = Map.empty
+          , basClosed     = []
+          , basIssues     = []
+          }
 
-    -- Include unclosed disable blocks extending to EOF
-    unclosedBlocks :: [(Int, (SuppressionDirective, Set LintCode))] -> [(Int, Int, Set LintCode)]
-    unclosedBlocks = snd . buildBlockRanges
+    stepBlock :: BlockAutomatonState -> IndexedDirective -> BlockAutomatonState
+    stepBlock st IndexedDirective { idDirId, idDirective, idCodes } =
+      case sdScope idDirective of
+        DirDisableFile     -> st
+        DirDisableNextLine -> st
+        DirDisableLine     -> st
+        DirDisableBlock    -> pushDisable idDirId (sdLine idDirective) idCodes st
+        DirEnableBlock     -> stepEnable idDirective idCodes st
+
+    pushDisable
+      :: DirectiveId
+      -> Int
+      -> Set LintCode
+      -> BlockAutomatonState
+      -> BlockAutomatonState
+    pushDisable dirId startLn codes st@BlockAutomatonState { basOpenByCode } =
+      let open' = L.foldl' pushOne basOpenByCode (Set.toList codes)
+      in st { basOpenByCode = open' }
+      where
+        pushOne m c = Map.insertWith (<>) c [(dirId, startLn)] m
+
+    stepEnable
+      :: SuppressionDirective
+      -> Set LintCode
+      -> BlockAutomatonState
+      -> BlockAutomatonState
+    stepEnable sd codes st@BlockAutomatonState { basOpenByCode, basClosed, basIssues }
+      | null (sdSelectors sd) =
+          if Map.null basOpenByCode
+            then st { basIssues = DirUnmatchedEnable sd : basIssues }
+            else
+              let (open', closedRev') =
+                    L.foldl' popAnyCode (Map.empty, basClosed) (Map.toList basOpenByCode)
+              in st { basOpenByCode = open', basClosed = closedRev' }
+      | otherwise =
+          let (open', closedRev', hadMissing) =
+                L.foldl' popRequestedCode (basOpenByCode, basClosed, False) (Set.toList codes)
+              issues' =
+                if hadMissing
+                  then DirUnmatchedEnable sd : basIssues
+                  else basIssues
+          in st
+               { basOpenByCode = open'
+               , basClosed     = closedRev'
+               , basIssues     = issues'
+               }
+      where
+        endLn = sdLine sd
+
+        popAnyCode (accOpen, closedRev) (c, frames) = case frames of
+          [] -> (accOpen, closedRev)
+          ((startId, startLn) : restFrames) ->
+            let closedRange = ClosedCodeRange
+                  { ccrDirId     = startId
+                  , ccrCode      = c
+                  , ccrStartLine = startLn
+                  , ccrEndLine   = endLn
+                  }
+                accOpen' = case restFrames of
+                  [] -> accOpen
+                  (nextFrame : moreFrames) ->
+                    Map.insert c (nextFrame : moreFrames) accOpen
+            in (accOpen', closedRange : closedRev)
+
+        popRequestedCode (curOpen, closedRev, anyMissing) c =
+          case Map.lookup c curOpen of
+            Nothing -> (curOpen, closedRev, True)
+            Just [] -> (Map.delete c curOpen, closedRev, True)
+            Just ((startId, startLn) : restFrames) ->
+              let closedRange = ClosedCodeRange
+                    { ccrDirId     = startId
+                    , ccrCode      = c
+                    , ccrStartLine = startLn
+                    , ccrEndLine   = endLn
+                    }
+                  curOpen' = case restFrames of
+                    [] -> Map.delete c curOpen
+                    (nextFrame : moreFrames) ->
+                      Map.insert c (nextFrame : moreFrames) curOpen
+              in (curOpen', closedRange : closedRev, anyMissing)
+
+    sealDirectiveTable
+      :: [IndexedDirective]
+      -> DirectiveTable 'PhaseBuilding
+      -> DirectiveTable 'PhaseSealed
+    sealDirectiveTable indexedDirs (BuildingTable BlockAutomatonState { basOpenByCode, basClosed, basIssues }) =
+      let closedRanges = reverse basClosed
+          openRanges =
+            [ OpenCodeRange
+                { ocrDirId     = dirId
+                , ocrCode      = c
+                , ocrStartLine = startLn
+                }
+            | (c, frames) <- Map.toList basOpenByCode
+            , (dirId, startLn) <- frames
+            ]
+          closedByCode =
+            L.foldl' (\m r -> Map.insertWith (<>) (ccrCode r) [r] m) Map.empty closedRanges
+          openByCode =
+            L.foldl' (\m r -> Map.insertWith (<>) (ocrCode r) [r] m) Map.empty openRanges
+          unclosedIds = Set.fromList (map ocrDirId openRanges)
+          unclosedIssues =
+            [ DirUnclosedDisable (idDirective dir)
+            | dir <- indexedDirs
+            , Set.member (idDirId dir) unclosedIds
+            ]
+      in SealedTable closedByCode openByCode (reverse basIssues <> unclosedIssues)
+
+    pointScopeMatches :: Int -> SuppressionDirective -> Bool
+    pointScopeMatches dLn SuppressionDirective { sdScope, sdLine } =
+      case sdScope of
+        DirDisableFile     -> True
+        DirDisableNextLine -> dLn == sdLine + 1
+        DirDisableLine     -> dLn == sdLine
+        DirDisableBlock    -> False
+        DirEnableBlock     -> False
+
+    isEnableDirective :: DirectiveScope -> Bool
+    isEnableDirective = \case
+      DirEnableBlock     -> True
+      DirDisableFile     -> False
+      DirDisableNextLine -> False
+      DirDisableLine     -> False
+      DirDisableBlock    -> False
 
     evalOne
-      :: [(Int, (SuppressionDirective, Set LintCode))]
-      -> [(Int, Int, Int, Set LintCode)]
-      -> ([Diagnostic], Set Int)
+      :: [IndexedDirective]
+      -> DirectiveTable 'PhaseSealed
+      -> ([Diagnostic], Set DirectiveId)
       -> Diagnostic
-      -> ([Diagnostic], Set Int)
-    evalOne indexedDirs closedBlocks (acc, usedSet) d =
-      let dLn = posLine (spanStart (diagSpan d))
+      -> ([Diagnostic], Set DirectiveId)
+    evalOne indexedDirs (SealedTable closedByCode openByCode _issues) (accRev, usedSet) d =
+      let dLn  = posLine (spanStart (diagSpan d))
           code = diagCode d
-          unclosed = unclosedBlocks indexedDirs
           matchingPointDirs =
-            [ idx
-            | (idx, (sd, codes)) <- indexedDirs
-            , code `Set.member` codes
-            , case sdScope sd of
-                DirDisableFile     -> True
-                DirDisableNextLine -> dLn == sdLine sd + 1
-                DirDisableLine     -> dLn == sdLine sd
-                _                  -> False
+            [ idDirId dir
+            | dir <- indexedDirs
+            , Set.member code (idCodes dir)
+            , pointScopeMatches dLn (idDirective dir)
             ]
           matchingClosed =
-            [ idx
-            | (idx, startLn, endLn, codes) <- closedBlocks
-            , code `Set.member` codes
-            , dLn >= startLn && dLn <= endLn
+            [ ccrDirId r
+            | r <- Map.findWithDefault [] code closedByCode
+            , dLn >= ccrStartLine r && dLn <= ccrEndLine r
             ]
           matchingOpen =
-            [ idx
-            | (idx, startLn, codes) <- unclosed
-            , code `Set.member` codes
-            , dLn >= startLn
+            [ ocrDirId r
+            | r <- Map.findWithDefault [] code openByCode
+            , dLn >= ocrStartLine r
             ]
           matches = matchingPointDirs <> matchingClosed <> matchingOpen
       in case matches of
-           [] -> (d : acc, usedSet)
-           _
-             | isRuleForbidden rulePol code ->
-                 let d' = d
-                       { diagExplanation =
-                           diagExplanation d
-                           <> " [forbid: inline suppression ignored by project policy]"
-                       }
-                 in (d' : acc, foldr Set.insert usedSet matches)
-             | otherwise ->
-                 (acc, foldr Set.insert usedSet matches)
+           [] -> (d : accRev, usedSet)
+           (firstMatch : otherMatches) ->
+             let usedSet' = L.foldl' (flip Set.insert) usedSet (firstMatch : otherMatches)
+             in if isRuleForbidden rulePol code
+                  then
+                    let d' = d
+                          { diagExplanation =
+                              diagExplanation d
+                              <> " [forbid: inline suppression ignored by project policy]"
+                          }
+                    in (d' : accRev, usedSet')
+                  else
+                    (accRev, usedSet')
 
 mkUnusedDirectiveDiag :: SuppressionDirective -> Diagnostic
-mkUnusedDirectiveDiag SuppressionDirective {..} = Diagnostic
+mkUnusedDirectiveDiag SuppressionDirective { sdSpan, sdLine } = Diagnostic
   { diagCode        = E101_QuotationalAbuse
   , diagSeverity    = SevWarning
   , diagSpan        = sdSpan
@@ -392,24 +918,155 @@ mkUnusedDirectiveDiag SuppressionDirective {..} = Diagnostic
   , diagPatches     = []
   }
 
+-- | Explicit stack frame for heading-role inheritance across section nesting.
+data HeadingRoleFrame = HeadingRoleFrame
+  { hrfLevel :: !Int
+  , hrfRole  :: !SectionRole
+  }
+  deriving stock (Eq, Show)
+
+shouldInheritParentRole :: SectionRole -> Bool
+shouldInheritParentRole = \case
+  RoleDocRoot          -> False
+  RoleConceptual       -> False
+  RoleParatext         -> True
+  RoleCatalog          -> True
+  RoleLifecycle {}     -> True
+  RolePlatformFiber {} -> True
+
 -- | Compute each section's effective genre 'SectionRole', inheriting procedural
 -- Lifecycle / Catalog / Paratext context from enclosing parent headings when a
 -- subsection heading is otherwise generic.
 assignEffectiveRoles :: [RawSection] -> [(SectionRole, RawSection)]
 assignEffectiveRoles secs =
-  let numH1 = length [ () | rs <- secs, rsLevel rs == 1 ]
-      go _ [] = []
-      go stack (rs : rest) =
-        let lvl      = rsLevel rs
-            popped   = dropWhile (\(l, _) -> lvl > 0 && l >= lvl) stack
-            ownRole  = classifyHeadingRole numH1 lvl (rsTitle rs)
-            effRole  = case (ownRole, popped) of
-              (RoleConceptual, (_, parentRole) : _)
-                | parentRole `notElem` [RoleConceptual, RoleDocRoot] -> parentRole
-              _ -> ownRole
-            stack'   = if lvl > 0 then (lvl, effRole) : popped else popped
-        in (effRole, rs) : go stack' rest
-  in go [] secs
+  let numH1 = length [rs | rs <- secs, rsLevel rs == 1]
+  in go numH1 [] secs
+  where
+    go :: Int -> [HeadingRoleFrame] -> [RawSection] -> [(SectionRole, RawSection)]
+    go numH1 stack = \case
+      [] -> []
+      (rs : rest) ->
+        let lvl     = rsLevel rs
+            popped  = dropWhile (\HeadingRoleFrame { hrfLevel } -> lvl > 0 && hrfLevel >= lvl) stack
+            ownRole = classifyHeadingRole numH1 lvl (rsTitle rs)
+            effRole = case ownRole of
+              RoleConceptual -> case listToMaybe popped of
+                Nothing -> RoleConceptual
+                Just HeadingRoleFrame { hrfRole = parentRole } ->
+                  if shouldInheritParentRole parentRole
+                    then parentRole
+                    else RoleConceptual
+              RoleDocRoot          -> RoleDocRoot
+              RoleParatext         -> RoleParatext
+              RoleCatalog          -> RoleCatalog
+              RoleLifecycle st     -> RoleLifecycle st
+              RolePlatformFiber pf -> RolePlatformFiber pf
+            stack' = if lvl > 0 then HeadingRoleFrame lvl effRole : popped else popped
+        in (effRole, rs) : go numH1 stack' rest
+
+-- | Head-to-head algorithmic evaluation across a document, surfacing CommonMark
+-- syntax errors explicitly via 'Either MarkdownParseError ComparisonSummary'.
+compareAlgorithmsOnDocChecked
+  :: SymbolTable
+  -> FilePath
+  -> Text
+  -> Either MarkdownParseError ComparisonSummary
+compareAlgorithmsOnDocChecked symTbl fp docText = do
+  pm <- parseCommonMarkDocument fp docText
+  let rawSections =
+        [ RawSection
+            { rsLevel     = psecLevel ps
+            , rsTitle     = psecTitle ps
+            , rsTitleSpan = psecTitleSpan ps
+            , rsSegments  = psecSegments ps
+            }
+        | ps <- pmSections pm
+        ]
+      roledSecs  = assignEffectiveRoles rawSections
+      perSection =
+        [ let rawSegToks = tokenizeProseSegments (rsSegments rs)
+              segToks =
+                [ SegmentedSentence
+                    { ssBoundary = ssBoundary rawSeg
+                    , ssTokens   =
+                        fst
+                          ( analyzeAndUnwrapSentenceQuotesWith
+                              defaultThresholdConfig
+                              emptyLexiconPolicy
+                              symTbl
+                              secRole
+                              (ssTokens rawSeg)
+                          )
+                    }
+                | rawSeg <- rawSegToks
+                ]
+              tokStreams = map ssTokens segToks
+              chartOuts  = map (parseSentenceChartNF symTbl True) tokStreams
+              sr1Outs    = map (parseSentenceShiftReduce symTbl beamWidth1) tokStreams
+              sr16Outs   = map (parseSentenceShiftReduce symTbl beamWidth16) tokStreams
+              rawBoundLFs =
+                [ (ssBoundary ss, poPrimaryLF co)
+                | (ss, co) <- zip segToks chartOuts
+                ]
+              segSents = buildSegmentSteps rawBoundLFs
+              sents    = map segmentStepLF segSents
+              centRes  = analyzeSectionDiscourse symTbl (rsTitle rs) segSents
+              gridRes  =
+                analyzeEntityGridSegmented
+                  symTbl
+                  (drBoundMetaphors centRes)
+                  fp
+                  (splitSegmentSteps segSents)
+          in SectionCompareRow
+               { scrRawSection   = rs
+               , scrTokenStreams = tokStreams
+               , scrChartOuts    = chartOuts
+               , scrSR1Outs      = sr1Outs
+               , scrSR16Outs     = sr16Outs
+               , scrSentences    = sents
+               , scrCentering    = centRes
+               , scrEntityGrid   = gridRes
+               }
+        | (secRole, rs) <- roledSecs
+        ]
+      allChartStats = concatMap (map poStats . scrChartOuts) perSection
+      allSR1Stats   = concatMap (map sroStats . scrSR1Outs) perSection
+      allSR16Stats  = concatMap (map sroStats . scrSR16Outs) perSection
+
+      treeInputs =
+        [ (scrRawSection row, (scrSentences row, sum (map NE.length (scrTokenStreams row))))
+        | row <- perSection
+        ]
+      secTree = buildSectionTree fp treeInputs
+      jgRes   = analyzeStructureJaccardGini secTree
+      jsdRes  = analyzeStructureJSD secTree
+
+      gridScores =
+        [ egrCoherenceScore (scrEntityGrid row)
+        | row <- perSection
+        , length (scrSentences row) >= 2
+        ]
+      avgGrid =
+        if null gridScores
+          then 1.0
+          else sum gridScores / fromIntegral (length gridScores)
+  Right ComparisonSummary
+    { cmpNumSentences           = length allChartStats
+    , cmpTotalRawCKYTrees       = sum (map csRawCKYRootParses allChartStats)
+    , cmpTotalEisnerNFTrees     = sum (map csEisnerNFRootParses allChartStats)
+    , cmpTotalSemClassesChart   = sum (map csSemanticClasses allChartStats)
+    , cmpTotalChartEdges        = sum (map csTotalChartEdges allChartStats)
+    , cmpSRGreedyCoverage       = length [s | s <- allSR1Stats, srsCompletedParses s > 0]
+    , cmpSRBeam16Coverage       = length [s | s <- allSR16Stats, srsCompletedParses s > 0]
+    , cmpChartCoverage          = length [c | c <- allChartStats, not (csRecoveredFallback c)]
+    , cmpSRTotalStatesBeam16    = sum (map srsStatesExplored allSR16Stats)
+    , cmpSRShiftReduceConflicts = sum (map srsShiftReduceConflicts allSR16Stats)
+    , cmpCenteringDiags         = concatMap (drDiagnostics . scrCentering) perSection
+    , cmpEntityGridDiags        = concatMap (egrDiagnostics . scrEntityGrid) perSection
+    , cmpAvgEntityGridScore     = avgGrid
+    , cmpJaccardGiniResult      = jgRes
+    , cmpSortalJSDResult        = jsdRes
+    }
 
 -- | Head-to-head algorithmic evaluation across a document:
 --   * Syntax: Unconstrained CKY vs Eisner Normal-Form CKY vs Greedy SR (beam=1) vs Beam SR (beam=16)
@@ -421,65 +1078,47 @@ compareAlgorithmsOnDoc
   -> Text
   -> ComparisonSummary
 compareAlgorithmsOnDoc symTbl fp docText =
-  let pm          = parseCommonMarkDocument fp docText
-      rawSections =
-        [ RawSection (psecLevel ps) (psecTitle ps) (psecTitleSpan ps) (psecSegments ps)
-        | ps <- pmSections pm
-        ]
-      roledSecs   = assignEffectiveRoles rawSections
-      perSection  =
-        [ let rawSegToks = tokenizeProseSegments (rsSegments rs)
-              segToks    =
-                [ (b, fst (analyzeAndUnwrapSentenceQuotesWith defaultThresholdConfig emptyLexiconPolicy symTbl secRole ts))
-                | (b, ts) <- rawSegToks
-                ]
-              tokStreams = map snd segToks
-              chartOuts  = map (parseSentenceChartNF symTbl True) tokStreams
-              sr1Outs    = map (parseSentenceShiftReduce symTbl 1) tokStreams
-              sr16Outs   = map (parseSentenceShiftReduce symTbl 16) tokStreams
-              segSents   = [ (b, lf) | ((b, _), co) <- zip segToks chartOuts, Just lf <- [poPrimaryLF co] ]
-              sents      = map snd segSents
-              centRes    = analyzeSectionDiscourse symTbl (rsTitle rs) segSents
-              gridRes    = analyzeEntityGridSegmented symTbl (drBoundMetaphors centRes) fp segSents
-          in (rs, tokStreams, chartOuts, sr1Outs, sr16Outs, sents, centRes, gridRes)
-        | (secRole, rs) <- roledSecs
-        ]
-      allChartStats = concat [ map poStats co | (_, _, co, _, _, _, _, _) <- perSection ]
-      allSR1Stats   = concat [ map sroStats s1 | (_, _, _, s1, _, _, _, _) <- perSection ]
-      allSR16Stats  = concat [ map sroStats s16 | (_, _, _, _, s16, _, _, _) <- perSection ]
-
-      treeInputs =
-        [ (rs, (sents, sum (map length ts)))
-        | (rs, ts, _, _, _, sents, _, _) <- perSection
-        ]
-      secTree = buildSectionTree fp treeInputs
-      jgRes   = analyzeStructureJaccardGini secTree
-      jsdRes  = analyzeStructureJSD secTree
-
-      gridScores = [ egrCoherenceScore gr | (_, _, _, _, _, sents, _, gr) <- perSection, length sents >= 2 ]
-      avgGrid    = if null gridScores then 1.0 else sum gridScores / fromIntegral (length gridScores)
-  in ComparisonSummary
-       { cmpNumSentences           = length allChartStats
-       , cmpTotalRawCKYTrees       = sum (map csRawCKYRootParses allChartStats)
-       , cmpTotalEisnerNFTrees     = sum (map csEisnerNFRootParses allChartStats)
-       , cmpTotalSemClassesChart   = sum (map csSemanticClasses allChartStats)
-       , cmpTotalChartEdges        = sum (map csTotalChartEdges allChartStats)
-       , cmpSRGreedyCoverage       = length [() | s <- allSR1Stats, srsCompletedParses s > 0]
-       , cmpSRBeam16Coverage       = length [() | s <- allSR16Stats, srsCompletedParses s > 0]
-       , cmpChartCoverage          = length [() | c <- allChartStats, not (csRecoveredFallback c)]
-       , cmpSRTotalStatesBeam16    = sum (map srsStatesExplored allSR16Stats)
-       , cmpSRShiftReduceConflicts = sum (map srsShiftReduceConflicts allSR16Stats)
-       , cmpCenteringDiags         = concat [ drDiagnostics cr | (_, _, _, _, _, _, cr, _) <- perSection ]
-       , cmpEntityGridDiags        = concat [ egrDiagnostics gr | (_, _, _, _, _, _, _, gr) <- perSection ]
-       , cmpAvgEntityGridScore     = avgGrid
-       , cmpJaccardGiniResult      = jgRes
-       , cmpSortalJSDResult        = jsdRes
-       }
+  case compareAlgorithmsOnDocChecked symTbl fp docText of
+    Right summary -> summary
+    Left mdErr ->
+      ComparisonSummary
+        { cmpNumSentences           = 0
+        , cmpTotalRawCKYTrees       = 0
+        , cmpTotalEisnerNFTrees     = 0
+        , cmpTotalSemClassesChart   = 0
+        , cmpTotalChartEdges        = 0
+        , cmpSRGreedyCoverage       = 0
+        , cmpSRBeam16Coverage       = 0
+        , cmpChartCoverage          = 0
+        , cmpSRTotalStatesBeam16    = 0
+        , cmpSRShiftReduceConflicts = 0
+        , cmpCenteringDiags         = [mkCommonMarkSyntaxDiag mdErr]
+        , cmpEntityGridDiags        = []
+        , cmpAvgEntityGridScore     = 1.0
+        , cmpJaccardGiniResult      = emptyStructureResult
+        , cmpSortalJSDResult        = emptyStructureResult
+        }
 
 -- | Render a structured specialist telemetry table comparing all implemented
 -- syntactic, discourse, and structural algorithms.
 renderComparisonReport :: FilePath -> ComparisonSummary -> Text
-renderComparisonReport fp ComparisonSummary {..} =
+renderComparisonReport fp ComparisonSummary
+  { cmpNumSentences
+  , cmpTotalRawCKYTrees
+  , cmpTotalEisnerNFTrees
+  , cmpTotalSemClassesChart
+  , cmpTotalChartEdges
+  , cmpSRGreedyCoverage
+  , cmpSRBeam16Coverage
+  , cmpChartCoverage
+  , cmpSRTotalStatesBeam16
+  , cmpSRShiftReduceConflicts
+  , cmpCenteringDiags
+  , cmpEntityGridDiags
+  , cmpAvgEntityGridScore
+  , cmpJaccardGiniResult
+  , cmpSortalJSDResult
+  } =
   let compressionRatio :: Double
       compressionRatio =
         if cmpTotalEisnerNFTrees == 0
@@ -538,20 +1177,27 @@ renderComparisonReport fp ComparisonSummary {..} =
        <> (if null roleLines then [] else "" : "  Inferred Discourse Module Types (RST / Swalesian Genre):" : roleLines)
        <> (if null pairLines then [] else "" : "  Sibling Partition Pair Telemetry:" : pairLines)
   where
-    summarizeCodes [] = ""
-    summarizeCodes ds =
-      "  [" <> T.intercalate ", " (map (lintCodeTag . diagCode) ds) <> "]"
+    summarizeCodes :: [Diagnostic] -> Text
+    summarizeCodes = \case
+      [] -> ""
+      (d : ds) ->
+        "  [" <> T.intercalate ", " (map (lintCodeTag . diagCode) (d : ds)) <> "]"
 
+    showDbl :: Double -> Text
     showDbl x =
-      let n = round (x * 100) :: Int
-      in T.pack (show (n `div` 100)) <> "."
-         <> T.justifyRight 2 '0' (T.pack (show (abs n `mod` 100)))
+      let n    = round (x * 100) :: Int
+          sign = if n < 0 then "-" else ""
+          mag  = abs n
+      in sign
+           <> T.pack (show (mag `quot` 100))
+           <> "."
+           <> T.justifyRight 2 '0' (T.pack (show (mag `rem` 100)))
 
 -- | Render lexical supertags, logical forms, Centering traces, QUD state, and
 -- Barzilay-Lapata Entity Grids for inspection (`strict dump-types`).
 renderTypeDump :: SymbolTable -> FilePath -> Text -> Text
 renderTypeDump symTbl fp docText =
-  let rep    = analyzeDocument (defaultPipelineConfig { pcMeasureRawCKY = True }) symTbl fp docText
+  let rep = analyzeDocument (defaultPipelineConfig { pcMeasureRawCKY = True }) symTbl fp docText
   in T.unlines $
        [ "=== Static Signature \\Gamma (" <> T.pack (show (frSymbolCount rep)) <> " grounded symbols) ==="
        , T.intercalate ", "
@@ -563,16 +1209,23 @@ renderTypeDump symTbl fp docText =
        <> concatMap (dumpSection symTbl) (frSections rep)
   where
     dumpSection :: SymbolTable -> SectionAnalysis -> [Text]
-    dumpSection tbl SectionAnalysis {..} =
+    dumpSection tbl SectionAnalysis
+      { saRawSection
+      , saTokenStreams
+      , saSentences
+      , saCentering
+      , saEntityGrid
+      } =
       [ "### Section: " <> rsTitle saRawSection <> " (level " <> T.pack (show (rsLevel saRawSection)) <> ")"
       ]
       <> concat
-           [ [ "  [S" <> T.pack (show idx) <> "] Tokens & Primary Supertags:"
-             , "    " <> T.intercalate "  "
-                 [ tokSurface t <> " :: " <> maybe "?" (renderCat . drvCat) (safeHead tags)
-                 | (t, tags) <- zip toks (supertagSentence tbl toks)
-                 ]
-             ]
+           [ let tokList = NE.toList toks
+             in [ "  [S" <> T.pack (show idx) <> "] Tokens & Primary Supertags:"
+                , "    " <> T.intercalate "  "
+                    [ tokSurface t <> " :: " <> maybe "?" (renderCat . drvCat) (listToMaybe tags)
+                    | (t, tags) <- zip tokList (supertagSentence tbl tokList)
+                    ]
+                ]
            | (idx, toks) <- zip [1 :: Int ..] saTokenStreams
            ]
       <> [ "  [LF " <> T.pack (show idx) <> "] " <> T.pack (show (sentenceSemSig s))
@@ -582,17 +1235,12 @@ renderTypeDump symTbl fp docText =
            <> ": Trans=" <> T.pack (show (stTransition tr))
            <> "  Cp=" <> fromMaybe "none" (stPrefCp tr)
            <> "  Cb=" <> fromMaybe "bot" (stBackwardCb tr)
-           <> "  QUD={" <> T.intercalate "," (take 6 (toListSet (stActiveQUD tr))) <> "}"
+           <> "  QUD={" <> T.intercalate "," (take 6 (Set.toList (stActiveQUD tr))) <> "}"
          | tr <- drTraces saCentering
          ]
       <> [ "  [Entity Grid] (Phi_EG = " <> T.pack (show (egrCoherenceScore saEntityGrid)) <> "):"
          , indentBlock "    " (renderEntityGridTable saEntityGrid)
          ]
-
-    safeHead []      = Nothing
-    safeHead (x : _) = Just x
-
-    toListSet = foldr (:) []
 
     indentBlock pref txt =
       T.unlines [ pref <> l | l <- T.lines txt ]

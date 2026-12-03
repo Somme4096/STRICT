@@ -1,25 +1,41 @@
+{-# LANGUAGE NamedFieldPuns #-}
+
 -- | Closed-world static signature \Sigma / \Gamma mapping domain identifiers,
 -- head nouns, and project glossary entries to ontological sorts.
 module Strict.Env.SymbolTable
   ( SymbolOrigin (..)
   , SymbolEntry (..)
   , SymbolTable (..)
+  , CaseLookupResult (..)
   , emptySymbolTable
   , insertSymbol
   , lookupExactSymbol
+  , lookupCaseExactStatus
   , lookupCaseExactSymbol
   , lookupByHeadNoun
+  , ArchitecturalMetaphor (..)
+  , MetaphorProfile (..)
+  , architecturalMetaphorName
+  , allArchitecturalMetaphors
+  , parseArchitecturalMetaphor
+  , metaphorProfile
+  , metaphorSort
   , suggestCompatibleSymbols
   , suggestCodeNearMatches
   , suggestEnglishHypernyms
+  , metaphorHeadAffinities
   , inferIdentifierSort
+  , IdentRunState (..)
   , splitIdentifierTokens
   ) where
 
-import Data.Char (isAlphaNum, isLower, isUpper)
+import Data.Char (isAlphaNum, isDigit, isLower, isUpper)
 import Data.List (sortOn)
+import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (listToMaybe)
 import Data.Ord (Down (..))
 import Data.Set (Set)
 import qualified Data.Set as Set
@@ -50,53 +66,318 @@ data SymbolTable = SymbolTable
   }
   deriving stock (Eq, Show)
 
+-- | Explicit outcome of case-sensitive symbol resolution in 'SymbolTable'.
+data CaseLookupResult
+  = CaseExactMatch !SymbolEntry
+  | GlossaryMatch !SymbolEntry
+  | CaseMismatch !SymbolEntry
+  | SymbolAbsent
+  deriving stock (Eq, Show)
+
 emptySymbolTable :: SymbolTable
 emptySymbolTable = SymbolTable Map.empty Map.empty Set.empty
 
 insertSymbol :: SymbolEntry -> SymbolTable -> SymbolTable
-insertSymbol entry@SymbolEntry {..} SymbolTable {..} =
+insertSymbol entry@SymbolEntry { symId, symHeadTokens, symOrigin } SymbolTable { stByExact, stByHead, stGlossary } =
   let exactKey = T.toCaseFold (unSymbolId symId)
-      stExact' = Map.insertWith (\new _old -> new) exactKey entry stByExact
+      stExact' = Map.insert exactKey entry stByExact
       headToks = map T.toCaseFold symHeadTokens
-      stHead'  = case reverse headToks of
-        (lastTok : _) | T.length lastTok >= 3 ->
-          Map.insertWith mergeUnique lastTok [entry] stByHead
-        _ -> stByHead
+      stHead'  = case listToMaybe (reverse headToks) of
+        Just lastTok
+          | T.length lastTok >= 3 ->
+              Map.insertWith mergeUniqueEntries lastTok [entry] stByHead
+          | otherwise -> stByHead
+        Nothing -> stByHead
       stGloss' = case symOrigin of
-        OriginGlossary _ -> Set.insert exactKey stGlossary
-        _                -> stGlossary
+        OriginGlossary {}   -> Set.insert exactKey stGlossary
+        OriginSourceCode {} -> stGlossary
   in SymbolTable stExact' stHead' stGloss'
-  where
-    mergeUnique :: [SymbolEntry] -> [SymbolEntry] -> [SymbolEntry]
-    mergeUnique xs ys =
-      let seen = Set.fromList [sid | SymbolEntry { symId = sid } <- ys]
-      in [x | x@SymbolEntry { symId = xid } <- xs, xid `Set.notMember` seen] <> ys
+
+mergeUniqueEntries :: [SymbolEntry] -> [SymbolEntry] -> [SymbolEntry]
+mergeUniqueEntries xs ys =
+  let seen = Set.fromList [symId y | y <- ys]
+  in [x | x <- xs, symId x `Set.notMember` seen] <> ys
 
 lookupExactSymbol :: Text -> SymbolTable -> Maybe SymbolEntry
-lookupExactSymbol raw SymbolTable {..} =
+lookupExactSymbol raw SymbolTable { stByExact } =
   Map.lookup (T.toCaseFold raw) stByExact
+
+-- | Classify whether a query matches an exact orthographic entry, a sanctioned
+-- glossary term, a case-mismatched source symbol, or is absent.
+lookupCaseExactStatus :: Text -> SymbolTable -> CaseLookupResult
+lookupCaseExactStatus raw tbl =
+  case lookupExactSymbol raw tbl of
+    Nothing -> SymbolAbsent
+    Just e
+      | unSymbolId (symId e) == raw -> CaseExactMatch e
+      | otherwise -> case symOrigin e of
+          OriginGlossary {}   -> GlossaryMatch e
+          OriginSourceCode {} -> CaseMismatch e
 
 -- | Case-sensitive symbol lookup for object-language quotation (`code` spans),
 -- accepting either an exact orthographic match (`unSymbolId symId == raw`) or
 -- an explicitly declared `strict.toml` glossary entry.
 lookupCaseExactSymbol :: Text -> SymbolTable -> Maybe SymbolEntry
-lookupCaseExactSymbol raw tbl =
-  case lookupExactSymbol raw tbl of
-    Just e
-      | unSymbolId (symId e) == raw
-        || (case symOrigin e of OriginGlossary _ -> True; _ -> False) ->
-          Just e
-    _ -> Nothing
+lookupCaseExactSymbol raw tbl = case lookupCaseExactStatus raw tbl of
+  CaseExactMatch e -> Just e
+  GlossaryMatch e  -> Just e
+  CaseMismatch {}  -> Nothing
+  SymbolAbsent     -> Nothing
 
 lookupByHeadNoun :: Text -> SymbolTable -> [SymbolEntry]
-lookupByHeadNoun noun SymbolTable {..} =
+lookupByHeadNoun noun SymbolTable { stByHead } =
   let k = singularize (T.toCaseFold noun)
   in Map.findWithDefault [] k stByHead
+
+-- | Closed vocabulary of architectural metaphors recognized by STRICT.
+data ArchitecturalMetaphor
+  = MetaGateway
+  | MetaBridge
+  | MetaPipeline
+  | MetaEngine
+  | MetaOrchestrator
+  | MetaFabric
+  | MetaMesh
+  | MetaLayer
+  | MetaBus
+  | MetaEcosystem
+  | MetaParadigm
+  | MetaSynergy
+  | MetaLandscape
+  | MetaBackbone
+  | MetaPillar
+  | MetaSubstratum
+  | MetaPortal
+  | MetaConductor
+  | MetaMachinery
+  | MetaFacade
+  | MetaHub
+  | MetaSentinel
+  | MetaBoundary
+  | MetaSubstrate
+  | MetaCatalyst
+  | MetaNexus
+  | MetaVortex
+  | MetaScaffold
+  deriving stock (Eq, Ord, Enum, Bounded, Show)
+
+-- | Sort, plain-English hypernyms, and code-head affinities for a metaphor.
+data MetaphorProfile = MetaphorProfile
+  { mpSort       :: !OntoSort
+  , mpHypernyms  :: !(NonEmpty Text)
+  , mpAffinities :: ![Text]
+  }
+  deriving stock (Eq, Show)
+
+-- | Canonical surface lemma for an 'ArchitecturalMetaphor'.
+architecturalMetaphorName :: ArchitecturalMetaphor -> Text
+architecturalMetaphorName = \case
+  MetaGateway      -> "gateway"
+  MetaBridge       -> "bridge"
+  MetaPipeline     -> "pipeline"
+  MetaEngine       -> "engine"
+  MetaOrchestrator -> "orchestrator"
+  MetaFabric       -> "fabric"
+  MetaMesh         -> "mesh"
+  MetaLayer        -> "layer"
+  MetaBus          -> "bus"
+  MetaEcosystem    -> "ecosystem"
+  MetaParadigm     -> "paradigm"
+  MetaSynergy      -> "synergy"
+  MetaLandscape    -> "landscape"
+  MetaBackbone     -> "backbone"
+  MetaPillar       -> "pillar"
+  MetaSubstratum   -> "substratum"
+  MetaPortal       -> "portal"
+  MetaConductor    -> "conductor"
+  MetaMachinery    -> "machinery"
+  MetaFacade       -> "facade"
+  MetaHub          -> "hub"
+  MetaSentinel     -> "sentinel"
+  MetaBoundary     -> "boundary"
+  MetaSubstrate    -> "substrate"
+  MetaCatalyst     -> "catalyst"
+  MetaNexus        -> "nexus"
+  MetaVortex       -> "vortex"
+  MetaScaffold     -> "scaffold"
+
+-- | Complete list of canonical architectural metaphor surface lemmas.
+allArchitecturalMetaphors :: [Text]
+allArchitecturalMetaphors =
+  [ architecturalMetaphorName m
+  | m <- [minBound .. maxBound]
+  ]
+
+metaphorByName :: Map Text ArchitecturalMetaphor
+metaphorByName =
+  Map.fromList
+    [ (T.toCaseFold (architecturalMetaphorName m), m)
+    | m <- [minBound .. maxBound]
+    ]
+
+-- | Case-insensitively resolve a surface noun to an 'ArchitecturalMetaphor'.
+parseArchitecturalMetaphor :: Text -> Maybe ArchitecturalMetaphor
+parseArchitecturalMetaphor raw =
+  Map.lookup (T.toCaseFold (T.strip raw)) metaphorByName
+
+-- | Ontological sort, register-preserving hypernyms, and head affinities for
+-- every 'ArchitecturalMetaphor'.
+metaphorProfile :: ArchitecturalMetaphor -> MetaphorProfile
+metaphorProfile = \case
+  MetaGateway -> MetaphorProfile
+    { mpSort       = Endpoint
+    , mpHypernyms  = "endpoint" :| ["router"]
+    , mpAffinities = ["router", "endpoint", "handler", "ingress", "proxy", "server", "api"]
+    }
+  MetaBridge -> MetaphorProfile
+    { mpSort       = Channel
+    , mpHypernyms  = "client" :| ["channel"]
+    , mpAffinities = ["adapter", "client", "connector", "codec", "ffi"]
+    }
+  MetaPipeline -> MetaphorProfile
+    { mpSort       = Process
+    , mpHypernyms  = "process" :| ["queue"]
+    , mpAffinities = ["pass", "stage", "stream", "queue", "worker", "runner"]
+    }
+  MetaEngine -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "component" :| ["module"]
+    , mpAffinities = ["evaluator", "checker", "parser", "compiler", "solver", "processor"]
+    }
+  MetaOrchestrator -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "worker" :| ["service"]
+    , mpAffinities = ["scheduler", "runner", "coordinator", "dispatcher", "worker", "supervisor"]
+    }
+  MetaFabric -> MetaphorProfile
+    { mpSort       = Channel
+    , mpHypernyms  = "channel" :| ["queue"]
+    , mpAffinities = ["bus", "channel", "network", "transport", "router"]
+    }
+  MetaMesh -> MetaphorProfile
+    { mpSort       = Channel
+    , mpHypernyms  = "channel" :| ["router"]
+    , mpAffinities = ["router", "client", "pool", "transport", "channel"]
+    }
+  MetaLayer -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "module" :| ["component"]
+    , mpAffinities = ["module", "service", "store", "cache", "middleware", "handler"]
+    }
+  MetaBus -> MetaphorProfile
+    { mpSort       = Channel
+    , mpHypernyms  = "queue" :| ["channel"]
+    , mpAffinities = ["queue", "channel", "broker", "dispatcher"]
+    }
+  MetaEcosystem -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "component" :| ["module"]
+    , mpAffinities = defaultMetaphorAffinities
+    }
+  MetaParadigm -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "component" :| ["module"]
+    , mpAffinities = defaultMetaphorAffinities
+    }
+  MetaSynergy -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "component" :| ["module"]
+    , mpAffinities = defaultMetaphorAffinities
+    }
+  MetaLandscape -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "component" :| ["module"]
+    , mpAffinities = defaultMetaphorAffinities
+    }
+  MetaBackbone -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "component" :| ["module"]
+    , mpAffinities = ["router", "channel", "service", "module"]
+    }
+  MetaPillar -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "component" :| ["module"]
+    , mpAffinities = defaultMetaphorAffinities
+    }
+  MetaSubstratum -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "component" :| ["module"]
+    , mpAffinities = ["store", "runtime", "service", "module"]
+    }
+  MetaPortal -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "endpoint" :| ["server"]
+    , mpAffinities = ["endpoint", "server", "router", "handler", "ingress"]
+    }
+  MetaConductor -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "worker" :| ["service"]
+    , mpAffinities = ["scheduler", "runner", "coordinator", "dispatcher", "worker"]
+    }
+  MetaMachinery -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "component" :| ["module"]
+    , mpAffinities = defaultMetaphorAffinities
+    }
+  MetaFacade -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "module" :| ["endpoint"]
+    , mpAffinities = ["interface", "adapter", "handler", "module", "endpoint"]
+    }
+  MetaHub -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "router" :| ["server"]
+    , mpAffinities = ["router", "server", "broker", "dispatcher", "handler"]
+    }
+  MetaSentinel -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "validator" :| ["checker"]
+    , mpAffinities = ["validator", "checker", "guard", "handler"]
+    }
+  MetaBoundary -> MetaphorProfile
+    { mpSort       = Endpoint
+    , mpHypernyms  = "endpoint" :| ["module"]
+    , mpAffinities = ["validator", "handler", "schema", "parser", "interface", "port", "adapter"]
+    }
+  MetaSubstrate -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "component" :| ["module"]
+    , mpAffinities = ["store", "runtime", "service", "module"]
+    }
+  MetaCatalyst -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "component" :| ["module"]
+    , mpAffinities = ["worker", "handler", "service", "module"]
+    }
+  MetaNexus -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "router" :| ["module"]
+    , mpAffinities = ["router", "broker", "service", "module"]
+    }
+  MetaVortex -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "component" :| ["module"]
+    , mpAffinities = defaultMetaphorAffinities
+    }
+  MetaScaffold -> MetaphorProfile
+    { mpSort       = Component
+    , mpHypernyms  = "component" :| ["module"]
+    , mpAffinities = ["module", "service", "handler"]
+    }
+
+defaultMetaphorAffinities :: [Text]
+defaultMetaphorAffinities = ["handler", "service", "router", "module"]
+
+-- | Infer the expected ontological sort for a surface metaphor lemma.
+metaphorSort :: Text -> OntoSort
+metaphorSort raw = case parseArchitecturalMetaphor raw of
+  Just meta -> mpSort (metaphorProfile meta)
+  Nothing   -> Component
 
 -- | Rank grounded NOMINAL symbols in \Gamma_{ext} with verified morphemic
 -- affinity (never lowercase helper functions and never zero-affinity guesses!).
 suggestCompatibleSymbols :: OntoSort -> Text -> SymbolTable -> [SymbolEntry]
-suggestCompatibleSymbols targetSort surfaceMetaphor SymbolTable {..} =
+suggestCompatibleSymbols targetSort surfaceMetaphor SymbolTable { stByExact } =
   let allEntries = Map.elems stByExact
       compatible =
         [ (scoreEntry hits e, e)
@@ -108,44 +389,54 @@ suggestCompatibleSymbols targetSort surfaceMetaphor SymbolTable {..} =
         ]
   in map snd $ take 3 $ sortOn (Down . fst) compatible
   where
+    metaHints :: [Text]
     metaHints = metaphorHeadAffinities (T.toCaseFold surfaceMetaphor)
 
-    isGlossary SymbolEntry { symOrigin = OriginGlossary _ } = True
-    isGlossary _ = False
+    isGlossary :: SymbolEntry -> Bool
+    isGlossary SymbolEntry { symOrigin } = case symOrigin of
+      OriginGlossary {}   -> True
+      OriginSourceCode {} -> False
 
     -- Exclude camelCase/snake_case verb functions (`routeRequest`, `parse_args`)
     -- from nominal NP replacement suggestions!
-    isNominalTypeOrRoute SymbolEntry { symId = SymbolId s, symOrigin = orig } =
-      case orig of
-        OriginGlossary _ -> True
-        OriginSourceCode _ ->
+    isNominalTypeOrRoute :: SymbolEntry -> Bool
+    isNominalTypeOrRoute SymbolEntry { symId = SymbolId s, symOrigin } =
+      case symOrigin of
+        OriginGlossary {}   -> True
+        OriginSourceCode {} ->
           "/" `T.isPrefixOf` s
-          || (case T.uncons s of Just (c, _) -> isUpper c; Nothing -> False)
+          || case T.uncons s of
+               Just pair -> isUpper (fst pair)
+               Nothing   -> False
 
+    isCompatible :: OntoSort -> Bool
     isCompatible s =
       case checkSelection s targetSort of
-        SortClash _ _ -> targetSort == TopSort
-        _             -> True
+        Subsumed     -> True
+        Coerced {}   -> True
+        SortClash {} -> False
 
-    countAffinityHits SymbolEntry {..} =
+    countAffinityHits :: SymbolEntry -> Int
+    countAffinityHits SymbolEntry { symHeadTokens } =
       length [ () | tok <- map T.toCaseFold symHeadTokens, tok `elem` metaHints ]
 
-    scoreEntry hits SymbolEntry {..} =
+    scoreEntry :: Int -> SymbolEntry -> Int
+    scoreEntry hits SymbolEntry { symSort, symOrigin } =
       let sortBonus :: Int
           sortBonus
             | symSort == targetSort          = 30
             | symSort `isSubsort` targetSort = 20
             | otherwise                      = 5
           originBonus = case symOrigin of
-            OriginGlossary _   -> 15
-            OriginSourceCode _ -> 10
+            OriginGlossary {}   -> 15
+            OriginSourceCode {} -> 10
       in sortBonus + 30 * hits + originBonus
 
 -- | Metric similarity matcher for UnboundCode (`HttpRoutre` -> `HttpRouter`)
 -- combining Character-Bigram Sorensen-Dice similarity and Morpheme Jaccard
 -- with a strict abstention gate (\tau = 0.45) to eliminate out-of-place guesses.
 suggestCodeNearMatches :: OntoSort -> Text -> SymbolTable -> [SymbolEntry]
-suggestCodeNearMatches targetSort queryRaw SymbolTable {..} =
+suggestCodeNearMatches targetSort queryRaw SymbolTable { stByExact } =
   let qLow   = T.toCaseFold queryRaw
       qBigs  = charBigrams qLow
       qMorph = Set.fromList (map T.toCaseFold (splitIdentifierTokens queryRaw))
@@ -187,52 +478,87 @@ suggestCodeNearMatches targetSort queryRaw SymbolTable {..} =
       in if u == 0 then 0.0 else fromIntegral (Set.size (Set.intersection a b)) / fromIntegral u
 
 -- | Register-preserving plain-English technical hypernyms (all closed-class
--- StdPrimitives!) conditioned on the metaphor and governing clause predicate.
+-- StdPrimitives!) conditioned on the metaphor, governing clause predicate, and
+-- ontological sort fallback.
 suggestEnglishHypernyms :: Text -> Text -> OntoSort -> [Text]
-suggestEnglishHypernyms metaRaw verbLemma _sort =
-  let m = T.toCaseFold metaRaw
-      v = T.toCaseFold verbLemma
-  in case m of
-       "gateway"
-         | v `elem` ["route", "dispatch", "forward"] -> ["router", "endpoint"]
-         | otherwise                                 -> ["endpoint", "router"]
-       "portal"       -> ["endpoint", "server"]
-       "boundary"
-         | v `elem` ["validate", "verify", "parse", "check", "reject"] -> ["validator", "endpoint"]
-         | otherwise                                                   -> ["endpoint", "module"]
-       "layer"
-         | v `elem` ["store", "cache", "read", "write"] -> ["store", "cache"]
-         | otherwise                                    -> ["module", "component"]
-       "orchestrator" -> ["worker", "service"]
-       "conductor"    -> ["worker", "service"]
-       "engine"
-         | v `elem` ["parse", "decode"]       -> ["parser", "component"]
-         | v `elem` ["validate", "check"]     -> ["validator", "checker"]
-         | otherwise                          -> ["component", "module"]
-       "machinery"    -> ["component", "module"]
-       "pipeline"     -> ["process", "queue"]
-       "fabric"       -> ["channel", "queue"]
-       "mesh"         -> ["channel", "router"]
-       "bus"          -> ["queue", "channel"]
-       "bridge"       -> ["client", "channel"]
-       "facade"       -> ["module", "endpoint"]
-       "hub"          -> ["router", "server"]
-       "sentinel"     -> ["validator", "checker"]
-       _              -> ["component", "module"]
+suggestEnglishHypernyms metaRaw verbLemma oSort =
+  let v = T.toCaseFold verbLemma
+  in case parseArchitecturalMetaphor metaRaw of
+       Nothing -> sortFallbackHypernyms oSort
+       Just meta -> case meta of
+         MetaGateway
+           | v `elem` ["route", "dispatch", "forward"] -> ["router", "endpoint"]
+           | otherwise                                 -> defaultHypernyms meta
+         MetaBoundary
+           | v `elem` ["validate", "verify", "parse", "check", "reject"] -> ["validator", "endpoint"]
+           | otherwise                                                   -> defaultHypernyms meta
+         MetaLayer
+           | v `elem` ["store", "cache", "read", "write"] -> ["store", "cache"]
+           | otherwise                                    -> defaultHypernyms meta
+         MetaEngine
+           | v `elem` ["parse", "decode"]   -> ["parser", "component"]
+           | v `elem` ["validate", "check"] -> ["validator", "checker"]
+           | otherwise                      -> defaultHypernyms meta
+         MetaBridge       -> defaultHypernyms meta
+         MetaPipeline     -> defaultHypernyms meta
+         MetaOrchestrator -> defaultHypernyms meta
+         MetaFabric       -> defaultHypernyms meta
+         MetaMesh         -> defaultHypernyms meta
+         MetaBus          -> defaultHypernyms meta
+         MetaEcosystem    -> defaultHypernyms meta
+         MetaParadigm     -> defaultHypernyms meta
+         MetaSynergy      -> defaultHypernyms meta
+         MetaLandscape    -> defaultHypernyms meta
+         MetaBackbone     -> defaultHypernyms meta
+         MetaPillar       -> defaultHypernyms meta
+         MetaSubstratum   -> defaultHypernyms meta
+         MetaPortal       -> defaultHypernyms meta
+         MetaConductor    -> defaultHypernyms meta
+         MetaMachinery    -> defaultHypernyms meta
+         MetaFacade       -> defaultHypernyms meta
+         MetaHub          -> defaultHypernyms meta
+         MetaSentinel     -> defaultHypernyms meta
+         MetaSubstrate    -> defaultHypernyms meta
+         MetaCatalyst     -> defaultHypernyms meta
+         MetaNexus        -> defaultHypernyms meta
+         MetaVortex       -> defaultHypernyms meta
+         MetaScaffold     -> defaultHypernyms meta
+  where
+    defaultHypernyms :: ArchitecturalMetaphor -> [Text]
+    defaultHypernyms = NE.toList . mpHypernyms . metaphorProfile
 
+    sortFallbackHypernyms :: OntoSort -> [Text]
+    sortFallbackHypernyms = \case
+      TopSort     -> ["component", "module"]
+      Artifact    -> ["component", "module"]
+      Component   -> ["component", "module"]
+      Endpoint    -> ["endpoint", "router"]
+      Channel     -> ["channel", "queue"]
+      Data        -> ["payload", "record"]
+      Container   -> ["buffer", "store"]
+      Config      -> ["config", "policy"]
+      Eventuality -> ["process", "operation"]
+      Process     -> ["process", "operation"]
+      Abstract    -> ["metric", "schema"]
+      Fault       -> ["error", "fault"]
+      Metric      -> ["metric", "bound"]
+      Protocol    -> ["protocol", "schema"]
+      Agent       -> ["caller", "operator"]
+      BotSort     -> ["component", "module"]
+
+-- | Morphemic head affinities for ranking compatible grounded repository symbols.
 metaphorHeadAffinities :: Text -> [Text]
-metaphorHeadAffinities = \case
-  "gateway"      -> ["router", "endpoint", "handler", "ingress", "proxy", "server", "api"]
-  "boundary"     -> ["validator", "handler", "schema", "parser", "interface", "port", "adapter"]
-  "layer"        -> ["module", "service", "store", "cache", "middleware", "handler"]
-  "orchestrator" -> ["scheduler", "runner", "coordinator", "dispatcher", "worker", "supervisor"]
-  "engine"       -> ["evaluator", "checker", "parser", "compiler", "solver", "processor"]
-  "pipeline"     -> ["pass", "stage", "stream", "queue", "worker", "runner"]
-  "fabric"       -> ["bus", "channel", "network", "transport", "router"]
-  "mesh"         -> ["router", "client", "pool", "transport", "channel"]
-  "bridge"       -> ["adapter", "client", "connector", "codec", "ffi"]
-  "bus"          -> ["queue", "channel", "broker", "dispatcher"]
-  _              -> ["handler", "service", "router", "module"]
+metaphorHeadAffinities raw = case parseArchitecturalMetaphor raw of
+  Just meta -> mpAffinities (metaphorProfile meta)
+  Nothing   -> defaultMetaphorAffinities
+
+-- | Lexer state tracking character runs inside camelCase/PascalCase identifiers.
+data IdentRunState
+  = IdentEmpty
+  | IdentLower !String
+  | IdentUpper !String
+  | IdentDigit !String
+  deriving stock (Eq, Show)
 
 -- | Decompose PascalCase, camelCase, snake_case, kebab-case, and URI routes
 -- into constituent lexical morphemes.
@@ -240,21 +566,42 @@ splitIdentifierTokens :: Text -> [Text]
 splitIdentifierTokens raw =
   let cleaned = T.map (\c -> if isAlphaNum c then c else ' ') raw
       chunks  = T.words cleaned
-  in concatMap splitCamel chunks
+  in concatMap splitChunk chunks
   where
-    splitCamel :: Text -> [Text]
-    splitCamel t
-      | T.null t  = []
-      | otherwise = go [] (T.unpack t)
+    flushState :: IdentRunState -> [Text]
+    flushState = \case
+      IdentEmpty     -> []
+      IdentLower acc -> [T.pack (reverse acc)]
+      IdentUpper acc -> [T.pack (reverse acc)]
+      IdentDigit acc -> [T.pack (reverse acc)]
 
-    go acc [] = [T.pack (reverse acc) | not (null acc)]
-    go [] (c : cs) = go [c] cs
-    go (p : ps) (c : cs)
-      | isLower p && isUpper c =
-          T.pack (reverse (p : ps)) : go [c] cs
-      | isUpper p && isUpper c && (case cs of (n : _) -> isLower n; [] -> False) =
-          T.pack (reverse (p : ps)) : go [c] cs
-      | otherwise = go (c : p : ps) cs
+    splitChunk :: Text -> [Text]
+    splitChunk = go IdentEmpty . T.unpack
+      where
+        go :: IdentRunState -> String -> [Text]
+        go st [] = flushState st
+        go st (c : cs)
+          | isUpper c = case st of
+              IdentEmpty     -> go (IdentUpper [c]) cs
+              IdentUpper acc -> go (IdentUpper (c : acc)) cs
+              IdentLower acc -> T.pack (reverse acc) : go (IdentUpper [c]) cs
+              IdentDigit acc -> T.pack (reverse acc) : go (IdentUpper [c]) cs
+          | isLower c = case st of
+              IdentEmpty     -> go (IdentLower [c]) cs
+              IdentLower acc -> go (IdentLower (c : acc)) cs
+              IdentDigit acc -> go (IdentLower (c : acc)) cs
+              IdentUpper acc -> case acc of
+                []       -> go (IdentLower [c]) cs
+                (u : ps)
+                  | null ps   -> go (IdentLower [c, u]) cs
+                  | otherwise -> T.pack (reverse ps) : go (IdentLower [c, u]) cs
+          | isDigit c = case st of
+              IdentEmpty     -> go (IdentDigit [c]) cs
+              IdentLower acc -> go (IdentDigit (c : acc)) cs
+              IdentUpper acc -> go (IdentDigit (c : acc)) cs
+              IdentDigit acc -> go (IdentDigit (c : acc)) cs
+          | otherwise =
+              flushState st <> go IdentEmpty cs
 
 -- | Morpho-ontological sort inference over identifier head morphemes.
 inferIdentifierSort :: Text -> OntoSort
@@ -262,9 +609,9 @@ inferIdentifierSort raw
   | "/" `T.isPrefixOf` raw = Endpoint
   | "Err" `T.isPrefixOf` raw || "Error" `T.isSuffixOf` raw || "Exception" `T.isSuffixOf` raw = Fault
   | otherwise =
-      case reverse (map T.toCaseFold (splitIdentifierTokens raw)) of
-        (hd : _) -> classifyHead hd
-        []       -> Artifact
+      case listToMaybe (reverse (map T.toCaseFold (splitIdentifierTokens raw))) of
+        Just hd -> classifyHead hd
+        Nothing -> Artifact
   where
     classifyHead h
       | h `elem` ["endpoint", "route", "router", "handler", "controller", "rpc", "ingress", "listener"] = Endpoint

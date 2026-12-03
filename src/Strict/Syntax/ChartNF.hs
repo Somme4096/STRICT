@@ -1,16 +1,27 @@
+{-# LANGUAGE NamedFieldPuns #-}
+
 -- | Bottom-up CKY tabular chart parser equipped with Eisner (1996) normal-form
 -- constraints, alpha-modulo semantic equivalence quotienting, and maximal-span
 -- chunk recovery.
 module Strict.Syntax.ChartNF
-  ( ChartStats (..)
+  ( RawCKYMeasure (..)
+  , ParseStatus (..)
+  , ChunkPriority (..)
+  , ChartCell (..)
+  , ChartStats (..)
   , ParseOutcome (..)
+  , poPrimaryLF
   , parseSentenceChartNF
   , parseSentenceChartNFWith
   ) where
 
 import Data.List (nubBy, sortOn)
+import qualified Data.List as List
+import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Ord (Down (..))
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -22,9 +33,42 @@ import Strict.Semantics.Sort
 import Strict.Syntax.CCG
 import Strict.Types.Span
 
+-- | Explicit outcome of optional unconstrained CKY spurious-ambiguity measurement.
+data RawCKYMeasure
+  = RawNotRequested
+  | RawSkippedTooLong !Int
+  | RawCompleted !Int
+  deriving stock (Eq, Show)
+
+-- | Explicit algebraic classification of CKY parse results.
+data ParseStatus
+  = ParseUnique !SentenceLF
+  | ParseAmbiguous !(NonEmpty SentenceLF)
+  | ParseRecovered !SentenceLF
+  | ParseFailedNoFragment
+  deriving stock (Eq, Show)
+
+-- | Priority ordering of categorial projections during maximal-span fragment recovery.
+data ChunkPriority
+  = PrioNone
+  | PrioNom
+  | PrioNP
+  | PrioVP
+  | PrioSent
+  deriving stock (Eq, Ord, Enum, Bounded, Show)
+
+-- | Span-indexed chart derivation candidate used in maximal-projection recovery.
+data ChartCell = ChartCell
+  { ccStart :: !Int
+  , ccEnd   :: !Int
+  , ccDeriv :: !Deriv
+  }
+  deriving stock (Eq, Show)
+
 data ChartStats = ChartStats
   { csNumTokens          :: !Int
   , csRawCKYRootParses   :: !Int -- ^ Unconstrained CKY S-derivations (includes spurious ambiguity)
+  , csRawMeasure         :: !RawCKYMeasure
   , csEisnerNFRootParses :: !Int -- ^ Derivations surviving Eisner (1996) normal-form filter
   , csSemanticClasses    :: !Int -- ^ Distinct denotational SemSig equivalence classes
   , csTotalChartEdges    :: !Int -- ^ Total normal-form edges populated across triangular chart
@@ -33,19 +77,27 @@ data ChartStats = ChartStats
   deriving stock (Eq, Show)
 
 data ParseOutcome = ParseOutcome
-  { poPrimaryLF      :: !(Maybe SentenceLF)
+  { poStatus         :: !ParseStatus
   , poAllDistinctLFs :: ![SentenceLF]
   , poDiagnostics    :: ![Diagnostic]
   , poStats          :: !ChartStats
   }
   deriving stock (Eq, Show)
 
+-- | Total accessor extracting the primary 'SentenceLF' from a 'ParseOutcome'.
+poPrimaryLF :: ParseOutcome -> Maybe SentenceLF
+poPrimaryLF ParseOutcome { poStatus } = case poStatus of
+  ParseUnique lf        -> Just lf
+  ParseAmbiguous lfs    -> Just (NE.head lfs)
+  ParseRecovered lf     -> Just lf
+  ParseFailedNoFragment -> Nothing
+
 -- | Parse a tokenized sentence using CKY dynamic programming with Eisner (1996)
 -- normal-form constraints, quotienting root S derivations by 'SemSig'.
 parseSentenceChartNF
   :: SymbolTable
   -> Bool -- ^ Also run unconstrained CKY pass to measure spurious ambiguity compression
-  -> [Token]
+  -> NonEmpty Token
   -> ParseOutcome
 parseSentenceChartNF = parseSentenceChartNFWith emptyLexiconPolicy
 
@@ -54,37 +106,19 @@ parseSentenceChartNFWith
   :: LexiconPolicy
   -> SymbolTable
   -> Bool
-  -> [Token]
+  -> NonEmpty Token
   -> ParseOutcome
-parseSentenceChartNFWith _ _ _ [] = ParseOutcome
-  { poPrimaryLF      = Nothing
-  , poAllDistinctLFs = []
-  , poDiagnostics    = []
-  , poStats          = ChartStats 0 0 0 0 0 False
-  }
-parseSentenceChartNFWith lexPol symTbl measureRaw toks@(firstTok : _) =
-  let supertags = supertagSentenceWith lexPol symTbl toks
+parseSentenceChartNFWith lexPol symTbl measureRaw toksNE =
+  let firstTok  = NE.head toksNE
+      lastTok   = NE.last toksNE
+      supertags = supertagSentenceWith lexPol symTbl (NE.toList toksNE)
       n         = length supertags
       nfChart   = buildCKYChart lexPol symTbl True supertags
-      rawRoots  =
-        if measureRaw && n <= 16
-          then length [d | d <- Map.findWithDefault [] (0, n) (buildCKYChart lexPol symTbl False supertags)
-                         , CatS <- [drvCat d]]
-          else 0
-      nfRootsDecl =
-        [ (sLF, d)
-        | d <- Map.findWithDefault [] (0, n) nfChart
-        , CatS <- [drvCat d]
-        , SemSent sLF <- [drvSem d]
-        ]
-      nfRootsImp =
-        [ (sLF, impD)
-        | d <- Map.findWithDefault [] (0, n) nfChart
-        , impD <- imperativeRootShift d
-        , SemSent sLF <- [drvSem impD]
-        ]
-      nfRoots = if null nfRootsDecl then nfRootsImp else nfRootsDecl
-      totalEdges = sum (map length (Map.elems nfChart))
+      rootCells = Map.findWithDefault [] (0, n) nfChart
+      nfRootsDecl = mapMaybe extractRootSent rootCells
+      nfRootsImp  = concatMap (mapMaybe extractRootSent . imperativeRootShift) rootCells
+      nfRoots     = if null nfRootsDecl then nfRootsImp else nfRootsDecl
+      totalEdges  = sum (map length (Map.elems nfChart))
       -- Quotient root derivations by canonical SemSig
       bySemSig :: Map SemSig (SentenceLF, Deriv)
       bySemSig = Map.fromListWith (\_old new -> new)
@@ -93,22 +127,37 @@ parseSentenceChartNFWith lexPol symTbl measureRaw toks@(firstTok : _) =
         ]
       distinctLFs = map fst (Map.elems bySemSig)
       numClasses  = Map.size bySemSig
-      fullSpan    = mergeSpan (tokSpan firstTok) (tokSpan (last toks))
+      fullSpan    = mergeSpan (tokSpan firstTok) (tokSpan lastTok)
   in case distinctLFs of
        (primaryLF : restLFs) ->
-         let clauseDiags =
+         let rawMeasure
+               | not measureRaw = RawNotRequested
+               | n > 16         = RawSkippedTooLong n
+               | otherwise =
+                   let rawChart = buildCKYChart lexPol symTbl False supertags
+                       rawCells = Map.findWithDefault [] (0, n) rawChart
+                       rawCnt   = length (mapMaybe extractRootCat rawCells)
+                   in RawCompleted rawCnt
+             rawRoots = case rawMeasure of
+               RawNotRequested     -> 0
+               RawSkippedTooLong {} -> 0
+               RawCompleted cnt    -> cnt
+             clauseDiags =
                concatMap (dischargeClauseEffects . clfEffects) (sentenceClauses primaryLF)
-             ambigDiag =
-               if null restLFs
-                 then []
-                 else [mkAmbiguityDiag fullSpan primaryLF restLFs (length nfRoots)]
+             (status, ambigDiag) = case restLFs of
+               [] -> (ParseUnique primaryLF, [])
+               (secondLF : moreLFs) ->
+                 ( ParseAmbiguous (primaryLF :| (secondLF : moreLFs))
+                 , [mkAmbiguityDiag fullSpan primaryLF restLFs (length nfRoots)]
+                 )
          in ParseOutcome
-              { poPrimaryLF      = Just primaryLF
+              { poStatus         = status
               , poAllDistinctLFs = distinctLFs
               , poDiagnostics    = clauseDiags <> ambigDiag
               , poStats          = ChartStats
                   { csNumTokens          = n
                   , csRawCKYRootParses   = max rawRoots (length nfRoots)
+                  , csRawMeasure         = rawMeasure
                   , csEisnerNFRootParses = length nfRoots
                   , csSemanticClasses    = numClasses
                   , csTotalChartEdges    = totalEdges
@@ -117,20 +166,66 @@ parseSentenceChartNFWith lexPol symTbl measureRaw toks@(firstTok : _) =
               }
        [] ->
          -- Maximal-projection chunk recovery over populated chart spans
-         let (mFallbackLF, fbDiags) = recoverMaximalProjections fullSpan nfChart n
+         let (mFallbackLF, fbDiags) = recoverMaximalProjections fullSpan nfChart
+             (status, lfs) = case mFallbackLF of
+               Just fbLF -> (ParseRecovered fbLF, [fbLF])
+               Nothing   -> (ParseFailedNoFragment, [])
+             rawMeasure
+               | not measureRaw = RawNotRequested
+               | n > 16         = RawSkippedTooLong n
+               | otherwise      = RawCompleted 0
          in ParseOutcome
-              { poPrimaryLF      = mFallbackLF
-              , poAllDistinctLFs = maybe [] pure mFallbackLF
+              { poStatus         = status
+              , poAllDistinctLFs = lfs
               , poDiagnostics    = fbDiags
               , poStats          = ChartStats
                   { csNumTokens          = n
                   , csRawCKYRootParses   = 0
+                  , csRawMeasure         = rawMeasure
                   , csEisnerNFRootParses = 0
                   , csSemanticClasses    = 0
                   , csTotalChartEdges    = totalEdges
                   , csRecoveredFallback  = True
                   }
               }
+
+extractRootCat :: Deriv -> Maybe Deriv
+extractRootCat d = case drvCat d of
+  CatS           -> Just d
+  CatN {}        -> Nothing
+  CatNP {}       -> Nothing
+  CatPP {}       -> Nothing
+  CatComma       -> Nothing
+  CatAliasMarker -> Nothing
+  Slash {}       -> Nothing
+
+extractRootSent :: Deriv -> Maybe (SentenceLF, Deriv)
+extractRootSent d = case drvCat d of
+  CatS -> case drvSem d of
+    SemSent sLF        -> Just (sLF, d)
+    SemNom {}          -> Nothing
+    SemNP {}           -> Nothing
+    SemDet {}          -> Nothing
+    SemMod {}          -> Nothing
+    SemVP {}           -> Nothing
+    SemTrans {}        -> Nothing
+    SemCopulaAdj {}    -> Nothing
+    SemPrep {}         -> Nothing
+    SemGerund {}       -> Nothing
+    SemDiscourseMod {} -> Nothing
+    SemCondSub {}      -> Nothing
+    SemSentMod {}      -> Nothing
+    SemCoordConj {}    -> Nothing
+    SemCoordPart {}    -> Nothing
+    SemPunct           -> Nothing
+    SemAliasBind       -> Nothing
+    SemBindPart {}     -> Nothing
+  CatN {}        -> Nothing
+  CatNP {}       -> Nothing
+  CatPP {}       -> Nothing
+  CatComma       -> Nothing
+  CatAliasMarker -> Nothing
+  Slash {}       -> Nothing
 
 -- | Triangular CKY chart indexed by half-open token intervals (i, j) with
 -- 0 <= i < j <= n. Cell deduplication preserves distinct (Cat, RuleTag, SemSig)
@@ -142,11 +237,11 @@ buildCKYChart lexPol symTbl enforceNF lexCells =
         [ ((i, i + 1), tags)
         | (i, tags) <- zip [0 ..] lexCells
         ]
-  in foldl (fillSpanLength n) initChart [2 .. n]
+  in List.foldl' (fillSpanLength n) initChart [2 .. n]
   where
     fillSpanLength :: Int -> Map (Int, Int) [Deriv] -> Int -> Map (Int, Int) [Deriv]
     fillSpanLength n chart len =
-      foldl (fillCell len) chart [0 .. n - len]
+      List.foldl' (fillCell len) chart [0 .. n - len]
 
     fillCell :: Int -> Map (Int, Int) [Deriv] -> Int -> Map (Int, Int) [Deriv]
     fillCell len chart i =
@@ -179,9 +274,43 @@ buildCKYChart lexPol symTbl enforceNF lexCells =
       && sameSemProjection (drvSem d1) (drvSem d2)
 
     sameSemProjection :: SemVal -> SemVal -> Bool
-    sameSemProjection (SemSent s1) (SemSent s2) =
-      sentenceSemSig s1 == sentenceSemSig s2
-    sameSemProjection x y = x == y
+    sameSemProjection s1 s2 = case s1 of
+      SemSent lf1 -> case s2 of
+        SemSent lf2        -> sentenceSemSig lf1 == sentenceSemSig lf2
+        SemNom {}          -> False
+        SemNP {}           -> False
+        SemDet {}          -> False
+        SemMod {}          -> False
+        SemVP {}           -> False
+        SemTrans {}        -> False
+        SemCopulaAdj {}    -> False
+        SemPrep {}         -> False
+        SemGerund {}       -> False
+        SemDiscourseMod {} -> False
+        SemCondSub {}      -> False
+        SemSentMod {}      -> False
+        SemCoordConj {}    -> False
+        SemCoordPart {}    -> False
+        SemPunct           -> False
+        SemAliasBind       -> False
+        SemBindPart {}     -> False
+      SemNom {}          -> s1 == s2
+      SemNP {}           -> s1 == s2
+      SemDet {}          -> s1 == s2
+      SemMod {}          -> s1 == s2
+      SemVP {}           -> s1 == s2
+      SemTrans {}        -> s1 == s2
+      SemCopulaAdj {}    -> s1 == s2
+      SemPrep {}         -> s1 == s2
+      SemGerund {}       -> s1 == s2
+      SemDiscourseMod {} -> s1 == s2
+      SemCondSub {}      -> s1 == s2
+      SemSentMod {}      -> s1 == s2
+      SemCoordConj {}    -> s1 == s2
+      SemCoordPart {}    -> s1 == s2
+      SemPunct           -> s1 == s2
+      SemAliasBind       -> s1 == s2
+      SemBindPart {}     -> s1 == s2
 
 mkAmbiguityDiag :: Span -> SentenceLF -> [SentenceLF] -> Int -> Diagnostic
 mkAmbiguityDiag sp lf1 rest nfCount =
@@ -210,8 +339,8 @@ mkAmbiguityDiag sp lf1 rest nfCount =
             if null atts
               then "base-predication"
               else T.intercalate ", "
-                     [ maModLemma a <> " -> " <> maTargetCat a <> "(" <> maTargetKey a <> ")"
-                     | a <- atts
+                     [ maModLemma <> " -> " <> renderAttachTargetCat maTargetCat <> "(" <> maTargetKey <> ")"
+                     | ModAttachment { maModLemma, maTargetKey, maTargetCat } <- atts
                      ]
       in "[" <> attTxt <> "]"
 
@@ -221,52 +350,118 @@ mkAmbiguityDiag sp lf1 rest nfCount =
 recoverMaximalProjections
   :: Span
   -> Map (Int, Int) [Deriv]
-  -> Int
   -> (Maybe SentenceLF, [Diagnostic])
-recoverMaximalProjections fullSpan chart n =
+recoverMaximalProjections fullSpan chart =
   let candidates =
-        sortOn (\(i, j, d) -> (Down (rankDeriv d), Down (j - i), i))
-          [ (i, j, d)
+        sortOn (\ChartCell { ccStart, ccEnd, ccDeriv } ->
+                  (Down (chunkPriority ccDeriv), Down (ccEnd - ccStart), ccStart))
+          [ ChartCell i j d
           | ((i, j), ds) <- Map.toList chart
           , d <- ds
           , isUsefulChunk d
           ]
-      chosen = selectNonOverlapping [] candidates
-      diags  = concatMap (\(_, _, d) -> extractChunkDiags d) chosen
-      sLFs   = [sLF | (_, _, d) <- chosen, SemSent sLF <- [drvSem d]]
-      synthLF = case sLFs of
-        (s : _) -> Just s
-        []      -> synthesizeFallbackClause fullSpan [d | (_, _, d) <- chosen]
-      _ = n
+      chosen  = selectNonOverlapping [] candidates
+      diags   = concatMap (extractChunkDiags . ccDeriv) chosen
+      sLFs    = mapMaybe (extractSentLF . ccDeriv) chosen
+      synthLF = case listToMaybe sLFs of
+        Just s  -> Just s
+        Nothing -> synthesizeFallbackClause fullSpan (map ccDeriv chosen)
   in (synthLF, diags)
   where
-    rankDeriv :: Deriv -> Int
-    rankDeriv d = case drvCat d of
-      CatS   -> 4
-      c | c == vpCat -> 3
-      CatNP _ -> 2
-      CatN _  -> 1
-      _       -> 0
+    chunkPriority :: Deriv -> ChunkPriority
+    chunkPriority Deriv { drvCat } = case drvCat of
+      CatS             -> PrioSent
+      CatNP {}         -> PrioNP
+      CatN {}          -> PrioNom
+      Slash {}
+        | drvCat == vpCat -> PrioVP
+        | otherwise       -> PrioNone
+      CatPP {}         -> PrioNone
+      CatComma         -> PrioNone
+      CatAliasMarker   -> PrioNone
 
     isUsefulChunk :: Deriv -> Bool
-    isUsefulChunk d = rankDeriv d >= 2
+    isUsefulChunk d = case chunkPriority d of
+      PrioSent -> True
+      PrioVP   -> True
+      PrioNP   -> True
+      PrioNom  -> False
+      PrioNone -> False
 
-    selectNonOverlapping _ [] = []
-    selectNonOverlapping covered ((i, j, d) : rest)
-      | any (\(a, b) -> max i a < min j b) covered =
+    selectNonOverlapping :: [(Int, Int)] -> [ChartCell] -> [ChartCell]
+    selectNonOverlapping _covered [] = []
+    selectNonOverlapping covered (cell@ChartCell { ccStart, ccEnd } : rest)
+      | any (\(a, b) -> max ccStart a < min ccEnd b) covered =
           selectNonOverlapping covered rest
       | otherwise =
-          (i, j, d) : selectNonOverlapping ((i, j) : covered) rest
+          cell : selectNonOverlapping ((ccStart, ccEnd) : covered) rest
+
+    extractSentLF :: Deriv -> Maybe SentenceLF
+    extractSentLF Deriv { drvSem } = case drvSem of
+      SemSent sLF        -> Just sLF
+      SemNom {}          -> Nothing
+      SemNP {}           -> Nothing
+      SemDet {}          -> Nothing
+      SemMod {}          -> Nothing
+      SemVP {}           -> Nothing
+      SemTrans {}        -> Nothing
+      SemCopulaAdj {}    -> Nothing
+      SemPrep {}         -> Nothing
+      SemGerund {}       -> Nothing
+      SemDiscourseMod {} -> Nothing
+      SemCondSub {}      -> Nothing
+      SemSentMod {}      -> Nothing
+      SemCoordConj {}    -> Nothing
+      SemCoordPart {}    -> Nothing
+      SemPunct           -> Nothing
+      SemAliasBind       -> Nothing
+      SemBindPart {}     -> Nothing
+
+    extractNPEnt :: Deriv -> Maybe EntityRef
+    extractNPEnt Deriv { drvSem } = case drvSem of
+      SemNP ent _isPre _atts -> Just ent
+      SemNom {}              -> Nothing
+      SemDet {}              -> Nothing
+      SemMod {}              -> Nothing
+      SemVP {}               -> Nothing
+      SemTrans {}            -> Nothing
+      SemCopulaAdj {}        -> Nothing
+      SemPrep {}             -> Nothing
+      SemGerund {}           -> Nothing
+      SemSent {}             -> Nothing
+      SemDiscourseMod {}     -> Nothing
+      SemCondSub {}          -> Nothing
+      SemSentMod {}          -> Nothing
+      SemCoordConj {}        -> Nothing
+      SemCoordPart {}        -> Nothing
+      SemPunct               -> Nothing
+      SemAliasBind           -> Nothing
+      SemBindPart {}         -> Nothing
 
     extractChunkDiags :: Deriv -> [Diagnostic]
-    extractChunkDiags d = case drvSem d of
-      SemSent sLF ->
-        concatMap (dischargeClauseEffects . clfEffects) (sentenceClauses sLF)
-      _ -> dischargeClauseEffects (drvEffects d)
+    extractChunkDiags Deriv { drvSem, drvEffects } = case drvSem of
+      SemSent sLF        -> concatMap (dischargeClauseEffects . clfEffects) (sentenceClauses sLF)
+      SemNom {}          -> dischargeClauseEffects drvEffects
+      SemNP {}           -> dischargeClauseEffects drvEffects
+      SemDet {}          -> dischargeClauseEffects drvEffects
+      SemMod {}          -> dischargeClauseEffects drvEffects
+      SemVP {}           -> dischargeClauseEffects drvEffects
+      SemTrans {}        -> dischargeClauseEffects drvEffects
+      SemCopulaAdj {}    -> dischargeClauseEffects drvEffects
+      SemPrep {}         -> dischargeClauseEffects drvEffects
+      SemGerund {}       -> dischargeClauseEffects drvEffects
+      SemDiscourseMod {} -> dischargeClauseEffects drvEffects
+      SemCondSub {}      -> dischargeClauseEffects drvEffects
+      SemSentMod {}      -> dischargeClauseEffects drvEffects
+      SemCoordConj {}    -> dischargeClauseEffects drvEffects
+      SemCoordPart {}    -> dischargeClauseEffects drvEffects
+      SemPunct           -> dischargeClauseEffects drvEffects
+      SemAliasBind       -> dischargeClauseEffects drvEffects
+      SemBindPart {}     -> dischargeClauseEffects drvEffects
 
     synthesizeFallbackClause :: Span -> [Deriv] -> Maybe SentenceLF
     synthesizeFallbackClause sp ds =
-      let nps = [ent | d <- ds, SemNP ent _ _ <- [drvSem d]]
+      let nps = mapMaybe extractNPEnt ds
       in case nps of
            [] -> Nothing
            (firstEnt : restEnts) ->
@@ -274,7 +469,7 @@ recoverMaximalProjections fullSpan chart n =
                { clfPredLemma   = "fragment"
                , clfPredSurface = "fragment"
                , clfAgent       = Just (firstEnt { entRole = RoleSubj })
-               , clfTheme       = fmap (\e -> e { entRole = RoleObj }) ( safeHead restEnts )
+               , clfTheme       = fmap (\e -> e { entRole = RoleObj }) (listToMaybe restEnts)
                , clfObliques    = [ ("in", e { entRole = RoleOblique }) | e <- drop 1 restEnts ]
                , clfAttachments = []
                , clfPolarity    = PolPos
@@ -285,6 +480,3 @@ recoverMaximalProjections fullSpan chart n =
                , clfRawText     = T.intercalate " " (map drvSurface ds)
                , clfSpan        = sp
                }
-
-    safeHead []      = Nothing
-    safeHead (x : _) = Just x

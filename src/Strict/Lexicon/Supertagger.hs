@@ -1,7 +1,21 @@
+{-# LANGUAGE NamedFieldPuns #-}
+
 -- | Morphosyntactic tokenizer and CCG supertagger assigning refined directional
 -- lexical categories, ontological sorts, and modification modes to surface tokens.
 module Strict.Lexicon.Supertagger
-  ( Token (..)
+  ( TokenKind (..)
+  , Token (..)
+  , tokIsCode
+  , tokIsMath
+  , SegmentBoundary (..)
+  , SegmentedSentence (..)
+  , ComplexityScanState (..)
+  , ScannerState (..)
+  , ParenState (..)
+  , AdjEntry (..)
+  , AdvEntry (..)
+  , VerbValency (..)
+  , VerbEntry (..)
   , tokenizeProseSegments
   , tokenizeSentences
   , tokenizeSegmentedSentences
@@ -20,15 +34,23 @@ module Strict.Lexicon.Supertagger
   ) where
 
 import Data.Char (isAlphaNum, isDigit, isSpace, isUpper)
+import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.List.NonEmpty as NE
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe, listToMaybe)
+import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import Strict.Config (LexiconPolicy (..), emptyLexiconPolicy)
 import Strict.Env.SymbolTable
 import Strict.Markdown.CommonMark
-  ( ParsedMarkdown (..)
+  ( MarkdownParseError
+  , ParsedMarkdown (..)
   , ParsedSection (..)
-  , PieceKind (..)
+  , ProsePiece (..)
+  , ProsePieceKind (..)
   , ProseSegment (..)
   , parseCommonMarkDocument
   )
@@ -38,145 +60,326 @@ import Strict.Semantics.TCL
 import Strict.Syntax.CCG
 import Strict.Types.Span
 
+-- | Provenance classification of a surface token.
+data TokenKind
+  = TokProse
+  | TokInlineCode -- ^ Backtick-quoted literal identifier from CommonMark `code`
+  | TokInlineMath -- ^ TeX math literal from CommonMark `$...$`
+  deriving stock (Eq, Ord, Show)
+
 data Token = Token
-  { tokSurface  :: !Text
-  , tokLower    :: !Text
-  , tokIsCode   :: !Bool -- ^ Backtick-quoted literal identifier from CommonMark `code`
-  , tokIsMath   :: !Bool -- ^ TeX math literal from CommonMark `$...$`
-  , tokFocused  :: !Bool -- ^ Rooth (1992) focus F-marking from `*emph*` / `**strong**`
-  , tokSpan     :: !Span
+  { tokSurface :: !Text
+  , tokLower   :: !Text
+  , tokKind    :: !TokenKind
+  , tokFocused :: !Bool -- ^ Rooth (1992) focus F-marking from `*emph*` / `**strong**`
+  , tokSpan    :: !Span
+  }
+  deriving stock (Eq, Show)
+
+-- | Total predicate checking whether a token originated from inline @code@.
+tokIsCode :: Token -> Bool
+tokIsCode Token { tokKind } = case tokKind of
+  TokInlineCode -> True
+  TokProse      -> False
+  TokInlineMath -> False
+
+-- | Total predicate checking whether a token originated from inline @$math$@.
+tokIsMath :: Token -> Bool
+tokIsMath Token { tokKind } = case tokKind of
+  TokInlineMath -> True
+  TokProse      -> False
+  TokInlineCode -> False
+
+-- | Grosz & Sidner (1986) discourse-segment boundary marker for a sentence.
+data SegmentBoundary
+  = SegmentStart
+  | SegmentContinuation
+  deriving stock (Eq, Ord, Show)
+
+-- | Sentence token stream paired with its discourse-segment boundary marker.
+data SegmentedSentence = SegmentedSentence
+  { ssBoundary :: !SegmentBoundary
+  , ssTokens   :: !(NonEmpty Token)
+  }
+  deriving stock (Eq, Show)
+
+-- | Explicit state machine for scanning single-line complexity bounds such as
+-- @O(n log n)@ without swallowing unclosed @O(@ across newlines or EOF.
+data ComplexityScanState
+  = CompScanning !Pos !Int !String
+  deriving stock (Eq, Show)
+
+-- | Explicit finite-state cursor for scanning prose runs into 'Token's.
+data ScannerState
+  = ScanReady !Pos
+  | ScanWord !Pos !Pos !String
+  deriving stock (Eq, Show)
+
+-- | Explicit parenthesis-nesting automaton for sentence boundary segmentation.
+data ParenState
+  = ParenBalanced
+  | InsideParens !Int
+  deriving stock (Eq, Show)
+
+-- | Structured lexical entry for adjectives.
+data AdjEntry = AdjEntry
+  { adjMode      :: !CollocMode
+  , adjReqSort   :: !OntoSort
+  , adjReqAnim   :: !AnimacyGrade
+  , adjIsPrecond :: !Bool
+  }
+  deriving stock (Eq, Show)
+
+-- | Structured lexical entry for adverbs.
+data AdvEntry = AdvEntry
+  { advMode    :: !CollocMode
+  , advReqSort :: !OntoSort
+  , advReqAnim :: !AnimacyGrade
+  }
+  deriving stock (Eq, Show)
+
+-- | Syntactic valency frame of a lexical verb.
+data VerbValency
+  = ValTransitive !OntoSort
+  | ValIntransitive
+  | ValAmbitransitive !OntoSort
+  deriving stock (Eq, Show)
+
+-- | Structured lexical entry for verbs.
+data VerbEntry = VerbEntry
+  { veLemma    :: !Text
+  , veSubjSort :: !OntoSort
+  , veSubjAnim :: !AnimacyGrade
+  , veValency  :: !VerbValency
+  , veIsFault  :: !Bool
   }
   deriving stock (Eq, Show)
 
 -- | Convert span-indexed CommonMark 'ProseSegment's directly into sentence
 -- token streams paired with Grosz & Sidner (1986) discourse-segment boundaries
 -- (zero intermediate string stripping and zero reverse coordinate mapping!).
-tokenizeProseSegments :: [ProseSegment] -> [(Bool, [Token])]
-tokenizeProseSegments segs =
-  concat
-    [ zip (True : repeat False) sents
-    | ProseSegment {..} <- segs
-    , let rawToks = concatMap pieceToTokens psegPieces
-          sents   = splitOnSentenceTerminators (fuseMultiwordExpressions rawToks)
-    , not (null sents)
-    ]
+tokenizeProseSegments :: [ProseSegment] -> [SegmentedSentence]
+tokenizeProseSegments = concatMap segmentToSentences
   where
-    pieceToTokens :: (Span, PieceKind, Bool, Text) -> [Token]
-    pieceToTokens (sp, kind, isFoc, txt) = case kind of
-      PieceSpace     -> []
-      PieceDirective -> []
-      PieceCode      ->
-        [ Token txt (T.toCaseFold txt) True False isFoc sp ]
-      PieceMath      ->
-        [ Token txt (T.toCaseFold txt) False True isFoc sp ]
-      PieceText      ->
-        let Pos startLn startCol startOff = spanStart sp
-        in scanTokens (spanFile sp) isFoc startLn startCol startOff txt
+    segmentToSentences :: ProseSegment -> [SegmentedSentence]
+    segmentToSentences ProseSegment { psegPieces } =
+      let rawToks    = concatMap pieceToTokens psegPieces
+          sents      = splitOnSentenceTerminators (fuseMultiwordExpressions rawToks)
+          boundaries = SegmentStart : repeat SegmentContinuation
+      in zipWith SegmentedSentence boundaries sents
+
+    pieceToTokens :: ProsePiece -> [Token]
+    pieceToTokens ProsePiece { ppSpan, ppKind, ppFocused, ppText } = case ppKind of
+      ProseCode ->
+        [ Token ppText (T.toCaseFold ppText) TokInlineCode ppFocused ppSpan ]
+      ProseMath ->
+        [ Token ppText (T.toCaseFold ppText) TokInlineMath ppFocused ppSpan ]
+      ProseText ->
+        let Pos startLn startCol startOff = spanStart ppSpan
+        in scanTokens (spanFile ppSpan) ppFocused startLn startCol startOff ppText
 
 -- | Tokenize a raw Markdown snippet via the CommonMark tagless-final frontend.
-tokenizeSentences :: FilePath -> Int -> Text -> [[Token]]
+tokenizeSentences :: FilePath -> Int -> Text -> Either MarkdownParseError [NonEmpty Token]
 tokenizeSentences fp startLine rawBlock =
-  map snd (tokenizeSegmentedSentences fp startLine rawBlock)
+  map ssTokens <$> tokenizeSegmentedSentences fp startLine rawBlock
 
-tokenizeSegmentedSentences :: FilePath -> Int -> Text -> [(Bool, [Token])]
-tokenizeSegmentedSentences fp startLine rawBlock =
+tokenizeSegmentedSentences :: FilePath -> Int -> Text -> Either MarkdownParseError [SegmentedSentence]
+tokenizeSegmentedSentences fp startLine rawBlock = do
   let padded = T.replicate (max 0 (startLine - 1)) "\n" <> rawBlock
-      pm     = parseCommonMarkDocument fp padded
-      segs   = concatMap psecSegments (pmSections pm)
-  in tokenizeProseSegments segs
+  pm <- parseCommonMarkDocument fp padded
+  let segs = concatMap psecSegments (pmSections pm)
+  Right (tokenizeProseSegments segs)
+
+advancePos :: Pos -> Char -> Pos
+advancePos Pos { posLine, posCol, posOffset } c
+  | c == '\n' = Pos (posLine + 1) 1 (posOffset + 1)
+  | otherwise = Pos posLine (posCol + 1) (posOffset + 1)
 
 scanTokens :: FilePath -> Bool -> Int -> Int -> Int -> Text -> [Token]
-scanTokens fp isFoc = go
+scanTokens fp isFoc startLn startCol startOff =
+  go (ScanReady (Pos startLn startCol startOff))
   where
-    go line col off txt =
-      case T.uncons txt of
+    go :: ScannerState -> Text -> [Token]
+    go st remTxt = case st of
+      ScanReady curPos -> case T.uncons remTxt of
         Nothing -> []
-        Just (c, rest) ->
-          if c == '\n'
-           then go (line + 1) 1 (off + 1) rest
-           else if isSpace c
-             then go line (col + 1) (off + 1) rest
-             else if c `elem` [';', '!', '?', ',', '(', ')', ':']
-               then
-                 let s  = T.singleton c
-                     sp = Span fp (Pos line col off) (Pos line (col + 1) (off + 1))
-                 in Token s s False False isFoc sp : go line (col + 1) (off + 1) rest
-             else if c == '.' && not (startsRelativePath rest)
-               then
-                 let s  = "."
-                     sp = Span fp (Pos line col off) (Pos line (col + 1) (off + 1))
-                 in Token s s False False isFoc sp : go line (col + 1) (off + 1) rest
-             else
-               -- Check measure / complexity prefix like "O(1)", "O(n)"
-               if (c == 'O' && "(" `T.isPrefixOf` rest)
-                 then
-                   let (inside, afterParen) = T.break (== ')') rest
-                       full = "O" <> inside <> T.take 1 afterParen
-                       len  = T.length full
-                       sp   = Span fp (Pos line col off) (Pos line (col + len) (off + len))
-                   in Token full (T.toCaseFold full) False False isFoc sp
-                        : go line (col + len) (off + len) (T.drop 1 afterParen)
-                 else
-                   let (word, afterWord) = spanTokenWithInternalDots txt
-                       wFinal = if T.null word then T.singleton c else word
-                       afterFinal = if T.null word then rest else afterWord
-                       len = T.length wFinal
-                       sp  = Span fp (Pos line col off) (Pos line (col + len) (off + len))
-                   in Token wFinal (T.toCaseFold wFinal) False False isFoc sp
-                        : go line (col + len) (off + len) afterFinal
+        Just (c, rest)
+          | c == '\n' || isSpace c ->
+              go (ScanReady (advancePos curPos c)) rest
+          | c `elem` [';', '!', '?', ',', '(', ')', ':'] ->
+              let nextPos = advancePos curPos c
+                  s       = T.singleton c
+                  sp      = Span fp curPos nextPos
+              in Token s s TokProse isFoc sp : go (ScanReady nextPos) rest
+          | c == '.' && not (startsRelativePath rest) ->
+              let nextPos = advancePos curPos '.'
+                  sp      = Span fp curPos nextPos
+              in Token "." "." TokProse isFoc sp : go (ScanReady nextPos) rest
+          | c == '.' && startsRelativePath rest ->
+              go (ScanWord curPos (advancePos curPos '.') ['.']) rest
+          | c == 'O' && "(" `T.isPrefixOf` rest ->
+              case tryScanComplexity curPos rest of
+                Just (tok, nextPos, afterComp) ->
+                  tok : go (ScanReady nextPos) afterComp
+                Nothing ->
+                  go (ScanWord curPos (advancePos curPos 'O') ['O']) rest
+          | isWordChar c ->
+              go (ScanWord curPos (advancePos curPos c) [c]) rest
+          | otherwise ->
+              let nextPos = advancePos curPos c
+                  s       = T.singleton c
+                  sp      = Span fp curPos nextPos
+              in Token s (T.toCaseFold s) TokProse isFoc sp : go (ScanReady nextPos) rest
+
+      ScanWord startPos curPos revAcc -> case T.uncons remTxt of
+        Nothing ->
+          [flushWord startPos curPos revAcc]
+        Just (ch, afterCh)
+          | isWordChar ch ->
+              go (ScanWord startPos (advancePos curPos ch) (ch : revAcc)) afterCh
+          | ch == '.' -> case T.uncons afterCh of
+              Just nxtPair
+                | isWordChar (fst nxtPair) ->
+                    go (ScanWord startPos (advancePos curPos '.') ('.' : revAcc)) afterCh
+                | otherwise ->
+                    flushWord startPos curPos revAcc : go (ScanReady curPos) remTxt
+              Nothing ->
+                flushWord startPos curPos revAcc : go (ScanReady curPos) remTxt
+          | otherwise ->
+              flushWord startPos curPos revAcc : go (ScanReady curPos) remTxt
+
+    flushWord :: Pos -> Pos -> String -> Token
+    flushWord startPos endPos revAcc =
+      let w  = T.pack (reverse revAcc)
+          sp = Span fp startPos endPos
+      in Token w (T.toCaseFold w) TokProse isFoc sp
+
+    tryScanComplexity :: Pos -> Text -> Maybe (Token, Pos, Text)
+    tryScanComplexity startPos restAfterO = case T.uncons restAfterO of
+      Nothing -> Nothing
+      Just (openCh, afterOpen)
+        | openCh == '(' ->
+            let afterO    = advancePos startPos 'O'
+                afterOpenP = advancePos afterO '('
+            in stepComp (CompScanning afterOpenP 1 "(O") afterOpen
+        | otherwise -> Nothing
+      where
+        stepComp :: ComplexityScanState -> Text -> Maybe (Token, Pos, Text)
+        stepComp (CompScanning curPos depth revAcc) remComp = case T.uncons remComp of
+          Nothing -> Nothing
+          Just (ch, afterCh)
+            | ch == '\n' -> Nothing
+            | ch == '(' ->
+                stepComp (CompScanning (advancePos curPos ch) (depth + 1) (ch : revAcc)) afterCh
+            | ch == ')' ->
+                let nextPos = advancePos curPos ch
+                    revAcc' = ch : revAcc
+                in if depth <= 1
+                     then
+                       let full = T.pack (reverse revAcc')
+                           sp   = Span fp startPos nextPos
+                       in Just (Token full (T.toCaseFold full) TokProse isFoc sp, nextPos, afterCh)
+                     else
+                       stepComp (CompScanning nextPos (depth - 1) revAcc') afterCh
+            | otherwise ->
+                stepComp (CompScanning (advancePos curPos ch) depth (ch : revAcc)) afterCh
 
     startsRelativePath :: Text -> Bool
     startsRelativePath r =
       "/" `T.isPrefixOf` r || "\\" `T.isPrefixOf` r
 
-    spanTokenWithInternalDots :: Text -> (Text, Text)
-    spanTokenWithInternalDots = collect ""
-      where
-        collect acc remTxt =
-          case T.uncons remTxt of
-            Nothing -> (acc, "")
-            Just (ch, afterCh)
-              | isWordChar ch ->
-                  collect (acc <> T.singleton ch) afterCh
-              | ch == '.'
-              , Just (nxt, _) <- T.uncons afterCh
-              , isWordChar nxt ->
-                  collect (acc <> ".") afterCh
-              | otherwise -> (acc, remTxt)
-
     isWordChar ch =
       isAlphaNum ch || ch `elem` ['-', '_', '/', '\\', '\'', '<', '>', '%', '@', '+']
 
+isProseToken :: Token -> Bool
+isProseToken Token { tokKind } = case tokKind of
+  TokProse      -> True
+  TokInlineCode -> False
+  TokInlineMath -> False
+
+contractionMap :: Map Text (Text, Text)
+contractionMap = Map.fromList
+  [ ("don't",     ("do", "not"))
+  , ("doesn't",   ("does", "not"))
+  , ("didn't",    ("did", "not"))
+  , ("won't",     ("will", "not"))
+  , ("can't",     ("can", "not"))
+  , ("cannot",    ("can", "not"))
+  , ("isn't",     ("is", "not"))
+  , ("aren't",    ("are", "not"))
+  , ("wasn't",    ("was", "not"))
+  , ("weren't",   ("were", "not"))
+  , ("shouldn't", ("should", "not"))
+  , ("mustn't",   ("must", "not"))
+  , ("wouldn't",  ("would", "not"))
+  , ("couldn't",  ("could", "not"))
+  ]
+
+expandContraction :: Text -> Maybe (Text, Text)
+expandContraction w = Map.lookup w contractionMap
+
+measureUnits :: [Text]
+measureUnits =
+  ["ms", "us", "ns", "s", "sec", "bytes", "kb", "mb", "gb", "retries", "threads", "ops", "rps"]
+
+isNumericLiteral :: Text -> Bool
+isNumericLiteral s =
+  not (T.null s)
+  && T.any isDigit s
+  && T.all (\c -> isDigit c || c == '.') s
+  && not ("." `T.isSuffixOf` s)
+
 -- | Fuse contractions ("don't" -> "do" + "not") and multi-word quantificational
--- or discourse units ("< 10ms", "for example", "known as", "there will be").
+-- or discourse units ("< 10ms", "< 10 ms", "for example", "known as").
+-- Operates strictly over 'TokProse' tokens and never strips 'TokInlineCode'/'TokInlineMath'.
 fuseMultiwordExpressions :: [Token] -> [Token]
 fuseMultiwordExpressions = \case
   [] -> []
   -- Expand English negative contractions into Aux + "not"
   (t : ts)
-    | Just (auxBase, negSurf) <- expandContraction (tokLower t) ->
-        let tAux = Token auxBase auxBase False False (tokFocused t) (tokSpan t)
-            tNeg = Token negSurf "not" False False (tokFocused t) (tokSpan t)
+    | isProseToken t
+    , Just (auxBase, negSurf) <- expandContraction (tokLower t) ->
+        let tAux = Token auxBase auxBase TokProse (tokFocused t) (tokSpan t)
+            tNeg = Token negSurf "not" TokProse (tokFocused t) (tokSpan t)
         in tAux : tNeg : fuseMultiwordExpressions ts
+  -- Fuse 3-token comparator + numeric + unit ("<" + "10" + "ms" -> "<10ms")
+  (t1 : t2 : t3 : ts)
+    | isProseToken t1
+    , isProseToken t2
+    , isProseToken t3
+    , tokLower t1 `elem` ["<", "<=", ">", ">=", "~"]
+    , isNumericLiteral (tokLower t2)
+    , tokLower t3 `elem` measureUnits ->
+        let sp  = mergeSpan (tokSpan t1) (tokSpan t3)
+            sf  = tokSurface t1 <> tokSurface t2 <> tokSurface t3
+            foc = tokFocused t1 || tokFocused t2 || tokFocused t3
+        in Token sf (T.toCaseFold sf) TokProse foc sp
+             : fuseMultiwordExpressions ts
   -- Fuse comparator + numeric unit ("<" + "10ms" -> "<10ms")
   (t1 : t2 : ts)
-    | tokLower t1 `elem` ["<", "<=", ">", ">=", "~"]
-    , T.any isDigit (tokLower t2) ->
+    | isProseToken t1
+    , isProseToken t2
+    , tokLower t1 `elem` ["<", "<=", ">", ">=", "~"]
+    , isNumericLiteral (tokLower t2) || hasNumericUnit (tokLower t2) ->
         let sp = mergeSpan (tokSpan t1) (tokSpan t2)
             sf = tokSurface t1 <> tokSurface t2
-        in Token sf (T.toCaseFold sf) False False (tokFocused t1 || tokFocused t2) sp
+        in Token sf (T.toCaseFold sf) TokProse (tokFocused t1 || tokFocused t2) sp
              : fuseMultiwordExpressions ts
   -- Fuse numeric + unit ("10" + "ms" / "retries" / "bytes")
   (t1 : t2 : ts)
-    | T.all isDigit (tokLower t1)
-    , tokLower t2 `elem` ["ms", "us", "ns", "s", "sec", "bytes", "kb", "mb", "gb", "retries", "threads", "ops", "rps"] ->
+    | isProseToken t1
+    , isProseToken t2
+    , isNumericLiteral (tokLower t1)
+    , tokLower t2 `elem` measureUnits ->
         let sp = mergeSpan (tokSpan t1) (tokSpan t2)
             sf = tokSurface t1 <> " " <> tokSurface t2
-        in Token sf (T.toCaseFold sf) False False (tokFocused t1 || tokFocused t2) sp
+        in Token sf (T.toCaseFold sf) TokProse (tokFocused t1 || tokFocused t2) sp
              : fuseMultiwordExpressions ts
   -- Fuse "for example" / "in particular" / "known as" / "other than"
   (t1 : t2 : ts)
-    | (tokLower t1, tokLower t2) `elem`
+    | isProseToken t1
+    , isProseToken t2
+    , (tokLower t1, tokLower t2) `elem`
         [ ("for", "example")
         , ("in", "particular")
         , ("known", "as")
@@ -184,57 +387,64 @@ fuseMultiwordExpressions = \case
         ] ->
         let sp = mergeSpan (tokSpan t1) (tokSpan t2)
             sf = tokSurface t1 <> " " <> tokSurface t2
-        in Token sf (tokLower t1 <> " " <> tokLower t2) False False (tokFocused t1 || tokFocused t2) sp
+        in Token sf (tokLower t1 <> " " <> tokLower t2) TokProse (tokFocused t1 || tokFocused t2) sp
              : fuseMultiwordExpressions ts
   (t : ts) -> t : fuseMultiwordExpressions ts
-  where
-    expandContraction = \case
-      "don't"    -> Just ("do", "not")
-      "doesn't"  -> Just ("does", "not")
-      "didn't"   -> Just ("did", "not")
-      "won't"    -> Just ("will", "not")
-      "can't"    -> Just ("can", "not")
-      "cannot"   -> Just ("can", "not")
-      "isn't"    -> Just ("is", "not")
-      "aren't"   -> Just ("are", "not")
-      "wasn't"   -> Just ("was", "not")
-      "shouldn't"-> Just ("should", "not")
-      "mustn't"  -> Just ("must", "not")
-      _          -> Nothing
 
-splitOnSentenceTerminators :: [Token] -> [[Token]]
-splitOnSentenceTerminators = go 0 []
+splitOnSentenceTerminators :: [Token] -> [NonEmpty Token]
+splitOnSentenceTerminators = go ParenBalanced []
   where
-    go :: Int -> [Token] -> [Token] -> [[Token]]
-    go _ acc [] = [reverse acc | not (null acc)]
-    go pDepth acc (t : ts)
+    flushAcc :: [Token] -> [NonEmpty Token]
+    flushAcc acc = case NE.nonEmpty (reverse acc) of
+      Just sentNE -> [sentNE]
+      Nothing     -> []
+
+    go :: ParenState -> [Token] -> [Token] -> [NonEmpty Token]
+    go ParenBalanced acc [] = flushAcc acc
+    go (InsideParens _depth) acc [] = flushAcc acc
+    go pState acc (t : ts)
+      | not (isProseToken t) =
+          go pState (t : acc) ts
       | tokSurface t == "(" =
           let commaTok = t { tokSurface = ",", tokLower = "," }
-          in go (pDepth + 1) (commaTok : acc) ts
+              pState'  = case pState of
+                ParenBalanced  -> InsideParens 1
+                InsideParens d -> InsideParens (d + 1)
+          in go pState' (commaTok : acc) ts
       | tokSurface t == ")" =
           let commaTok = t { tokSurface = ",", tokLower = "," }
-          in go (max 0 (pDepth - 1)) (commaTok : acc) ts
+              pState'  = case pState of
+                ParenBalanced  -> ParenBalanced
+                InsideParens d -> if d <= 1 then ParenBalanced else InsideParens (d - 1)
+          in go pState' (commaTok : acc) ts
       | tokSurface t == ":" =
           let commaTok = t { tokSurface = ",", tokLower = "," }
-          in go pDepth (commaTok : acc) ts
-      | pDepth > 0 && tokSurface t `elem` [".", ";", "!", "?"] =
-          -- Inside parenthetical citations/clauses (e.g. "(E000; E101; E201)" or "(Eisner 1996; Steedman 2000)"),
-          -- never split into disjoint root sentences.
-          let commaTok = t { tokSurface = ",", tokLower = "," }
-          in go pDepth (commaTok : acc) ts
-      | tokSurface t == "." && isAbbreviationBefore acc =
-          -- Preserve abbreviations like `e.g.`, `i.e.`, `vs.`, `Ch.`, `Fig.`, `et al.`
-          go pDepth acc ts
-      | tokSurface t `elem` [".", "!", "?", ";"] =
-          let sent = reverse acc
-          in (if null sent then id else (sent :)) (go pDepth [] ts)
-      | otherwise = go pDepth (t : acc) ts
+          in go pState (commaTok : acc) ts
+      | otherwise = case pState of
+          InsideParens _depth
+            | tokSurface t `elem` [".", ";", "!", "?"] ->
+                -- Inside parenthetical citations/clauses (e.g. "(E000; E101; E201)" or "(Eisner 1996; Steedman 2000)"),
+                -- never split into disjoint root sentences.
+                let commaTok = t { tokSurface = ",", tokLower = "," }
+                in go pState (commaTok : acc) ts
+            | otherwise ->
+                go pState (t : acc) ts
+          ParenBalanced
+            | tokSurface t == "." && isAbbreviationBefore acc ->
+                -- Preserve abbreviations like `e.g.`, `i.e.`, `vs.`, `Ch.`, `Fig.`, `et al.`
+                go ParenBalanced acc ts
+            | tokSurface t `elem` [".", "!", "?", ";"] ->
+                flushAcc acc <> go ParenBalanced [] ts
+            | otherwise ->
+                go ParenBalanced (t : acc) ts
 
     isAbbreviationBefore :: [Token] -> Bool
-    isAbbreviationBefore (prev : _) =
-      tokLower prev `elem`
-        [ "e.g", "i.e", "vs", "al", "ch", "sec", "fig", "pp", "vol", "no", "cf", "approx" ]
-    isAbbreviationBefore [] = False
+    isAbbreviationBefore acc = case listToMaybe acc of
+      Nothing   -> False
+      Just prev ->
+        isProseToken prev
+        && tokLower prev `elem`
+             [ "e.g", "i.e", "vs", "al", "ch", "sec", "fig", "pp", "vol", "no", "cf", "approx" ]
 
 -- | Assign one or more lexical CCG supertags ('Deriv' with 'RLex') to each token
 -- in a sentence under static repository signature \Gamma.
@@ -247,171 +457,295 @@ supertagSentenceWith :: LexiconPolicy -> SymbolTable -> [Token] -> [[Deriv]]
 supertagSentenceWith lexPol symTbl = map (supertagTokenWith lexPol symTbl)
 
 supertagTokenWith :: LexiconPolicy -> SymbolTable -> Token -> [Deriv]
-supertagTokenWith lexPol symTbl Token {..}
-  -- 1. Punctuation
-  | tokLower == "," =
-      [ lexDeriv CatComma SemPunct emptyBag ]
-
-  -- 2. Inline backtick code spans (post-Quine/Potts quotation pass):
-  --    * Found in \Gamma_{ext}  -> Grounded sid (can witness Fault if symSort == Fault)
-  --    * Expr / env / operational literal -> StdPrimitive
-  --    * Other well-formed object-language mention -> AutonymousCode (\ulcorner s \urcorner)
-  | tokIsCode =
+supertagTokenWith lexPol symTbl Token { tokSurface, tokLower, tokKind, tokFocused, tokSpan } =
+  case tokKind of
+    -- Inline backtick code spans (post-Quine/Potts quotation pass):
+    --   * Found in \Gamma_{ext}  -> Grounded sid (can witness Fault if symSort == Fault)
+    --   * Expr / env / operational literal -> StdPrimitive
+    --   * Other well-formed object-language mention -> AutonymousCode (\ulcorner s \urcorner)
+    TokInlineCode ->
       let (st, sSort, wit) = classifyInlineCode symTbl tokSurface tokLower tokSpan
-          focTag = ["[F]" | tokFocused]
-          ent    = EntityRef tokSurface tokSurface st sSort RoleSubj focTag tokSpan
-          nom    = NomSem tokSurface tokSurface st sSort focTag [] False True True
+          ent = EntityRef
+            { entHeadLemma = tokSurface
+            , entSurface   = tokSurface
+            , entStatus    = st
+            , entSort      = sSort
+            , entRole      = RoleSubj
+            , entMods      = []
+            , entFocus     = focMark
+            , entSpan      = tokSpan
+            }
+          nom = NomSem
+            { nsHeadLemma = tokSurface
+            , nsSurface   = tokSurface
+            , nsStatus    = st
+            , nsSort      = sSort
+            , nsMods      = []
+            , nsFocus     = focMark
+            , nsAttaches  = []
+            , nsPrecond   = False
+            , nsBareNP    = True
+            , nsIsCode    = True
+            }
       in [ lexDeriv (CatNP sSort) (SemNP ent False []) wit
          , lexDeriv (CatN sSort) (SemNom nom) wit
          ]
 
-  -- 3. Complexity / Quantitative Measure / Inline TeX Math ("$O(n \\log n)$", "O(1)", "<10ms", "3 retries", "404")
-  | tokIsMath || isMeasureToken tokSurface tokLower =
+    -- Inline TeX Math ("$O(n \\log n)$")
+    TokInlineMath ->
+      measureSupertags
+
+    -- Surface Prose Tokens
+    TokProse
+      -- 1. Punctuation
+      | tokLower == "," ->
+          [ lexDeriv CatComma SemPunct emptyBag ]
+
+      -- 2. Complexity / Quantitative Measure ("O(1)", "<10ms", "3 retries", "404")
+      | isMeasureToken tokLower ->
+          measureSupertags
+
+      -- 3. Alias Binding Markers ("hereafter", "called", "termed", "known as")
+      | tokLower `elem` ["hereafter", "called", "termed", "known as", "named"] ->
+          [ lexDeriv CatAliasMarker SemAliasBind emptyBag ]
+
+      -- 4. Closed-class Determiners & Demonstratives
+      | tokLower `elem` ["the", "a", "an", "each", "every", "any", "all", "its", "their", "our", "your"] ->
+          [ lexDeriv (Slash Fwd (plainSlash TopSort) (CatNP TopSort) (CatN TopSort))
+                     (SemDet tokLower (Just PolPos) Nothing)
+                     emptyBag
+          ]
+      | tokLower == "no" ->
+          [ lexDeriv (Slash Fwd (plainSlash TopSort) (CatNP TopSort) (CatN TopSort))
+                     (SemDet "no" (Just PolNeg) Nothing)
+                     emptyBag
+          ]
+      -- Ambiguous Bare vs Determiner Demonstratives ("this", "that", "these", "those")
+      -- King (2001): complex demonstrative `this N` is sortally restricted (NP/N),
+      -- whereas bare `this` is discourse-deictic NP[Deictic (BareDemonstrative)].
+      | tokLower `elem` ["this", "that", "these", "those"] ->
+          let bareEnt = EntityRef
+                { entHeadLemma = tokLower
+                , entSurface   = tokSurface
+                , entStatus    = Deictic (BareDemonstrative tokLower)
+                , entSort      = TopSort
+                , entRole      = RoleSubj
+                , entMods      = []
+                , entFocus     = focMark
+                , entSpan      = tokSpan
+                }
+          in [ lexDeriv (Slash Fwd (plainSlash TopSort) (CatNP TopSort) (CatN TopSort))
+                        (SemDet tokLower (Just PolPos) (Just (DetDemonstrative tokLower)))
+                        emptyBag
+             , lexDeriv (CatNP TopSort) (SemNP bareEnt False []) emptyBag
+             ]
+
+      -- 5. Pronouns, Discourse Participants & Expletive "there"
+      | tokLower `elem` ["it", "they", "them"] ->
+          let ent = EntityRef
+                { entHeadLemma = tokLower
+                , entSurface   = tokSurface
+                , entStatus    = Deictic (PersonalAnaphor tokLower)
+                , entSort      = TopSort
+                , entRole      = RoleSubj
+                , entMods      = []
+                , entFocus     = focMark
+                , entSpan      = tokSpan
+                }
+          in [ lexDeriv (CatNP TopSort) (SemNP ent False []) emptyBag ]
+      | tokLower `elem` ["i", "we", "you"] ->
+          let ent = EntityRef
+                { entHeadLemma = tokLower
+                , entSurface   = tokSurface
+                , entStatus    = Deictic (DiscourseParticipant tokLower)
+                , entSort      = Agent
+                , entRole      = RoleSubj
+                , entMods      = []
+                , entFocus     = focMark
+                , entSpan      = tokSpan
+                }
+          in [ lexDeriv (CatNP Agent) (SemNP ent False []) emptyBag ]
+      | tokLower == "there" ->
+          let ent = EntityRef
+                { entHeadLemma = "there"
+                , entSurface   = tokSurface
+                , entStatus    = StdPrimitive "there"
+                , entSort      = TopSort
+                , entRole      = RoleSubj
+                , entMods      = []
+                , entFocus     = focMark
+                , entSpan      = tokSpan
+                }
+          in [ lexDeriv (CatNP TopSort) (SemNP ent False []) emptyBag ]
+
+      -- 6. Conditional Subordinators & Discourse Connectives
+      | tokLower `elem` ["if", "when", "whenever"] ->
+          [ lexDeriv (Slash Fwd (plainSlash TopSort) (Slash Fwd (plainSlash TopSort) CatS CatS) CatS)
+                     (SemCondSub False)
+                     emptyBag
+          , lexDeriv (Slash Fwd (plainSlash TopSort) (Slash Bwd (plainSlash TopSort) CatS CatS) CatS)
+                     (SemCondSub False)
+                     emptyBag
+          ]
+      | tokLower == "unless" ->
+          [ lexDeriv (Slash Fwd (plainSlash TopSort) (Slash Fwd (plainSlash TopSort) CatS CatS) CatS)
+                     (SemCondSub True)
+                     emptyBag
+          , lexDeriv (Slash Fwd (plainSlash TopSort) (Slash Bwd (plainSlash TopSort) CatS CatS) CatS)
+                     (SemCondSub True)
+                     emptyBag
+          ]
+      | Just rel <- lookupDiscourseAdv tokLower ->
+          let m = plainMod tokLower Intersective TopSort AnimInanimatePassive Nothing False Nothing
+          in [ lexDeriv (Slash Fwd (plainSlash TopSort) CatS CatS) (SemDiscourseMod rel) emptyBag ]
+             <> [ lexDeriv (Slash Fwd (plainSlash TopSort) vpCat vpCat) (SemMod m) emptyBag
+                | tokLower `elem` ["also", "then", "instead"]
+                ]
+             <> [ lexDeriv (Slash Bwd (plainSlash TopSort) vpCat vpCat) (SemMod m) emptyBag
+                | tokLower `elem` ["also", "then", "instead"]
+                ]
+      | Just rel <- lookupCoordinator tokLower ->
+          [ lexDeriv (Slash Fwd (plainSlash TopSort) (Slash Bwd (plainSlash TopSort) CatS CatS) CatS)
+                     (SemCoordConj rel)
+                     emptyBag
+          ]
+
+      -- 7. Auxiliaries, Modals, Copulas, and Negation
+      | tokLower `elem` ["not", "never"] ->
+          let m = plainMod tokLower Intersective TopSort AnimInanimatePassive (Just PolNeg) False Nothing
+          in [ lexDeriv (Slash Fwd (plainSlash TopSort) vpCat vpCat) (SemMod m) emptyBag ]
+
+      | tokLower `elem` ["will", "can", "could", "must", "should", "may", "might", "would", "shall"] ->
+          let m = plainMod tokLower Intersective TopSort AnimInanimatePassive Nothing False Nothing
+          in [ lexDeriv (Slash Fwd (plainSlash TopSort) vpCat vpCat) (SemMod m) emptyBag ]
+
+      -- "do" / "does" / "did": BOTH auxiliary (VP/VP) AND light main verb ((S\NP)/NP)!
+      -- Handles BOTH `"I do this."` (main verb!) and `"I do not do this."` / `"It does not accept XML."` (auxiliary!)
+      | tokLower `elem` ["do", "does", "did"] ->
+          let auxMod = plainMod "do" Intersective TopSort AnimInanimatePassive Nothing False Nothing
+              mainVp = VPSem
+                { vpPredLemma     = "do"
+                , vpPredSurface   = tokSurface
+                , vpPredSpan      = tokSpan
+                , vpSubjReqSort   = Agent
+                , vpSubjReqAnim   = AnimTeleoAutomaton
+                , vpAdvAnimOrigin = Nothing
+                , vpObjReqSort    = TopSort
+                , vpTheme         = Nothing
+                , vpObliques      = []
+                , vpAttaches      = []
+                , vpPolarity      = PolPos
+                , vpIsFaultVerb   = False
+                , vpIsSpecific    = False
+                , vpIsCopula      = False
+                , vpDomains       = Set.singleton "do"
+                }
+          in [ lexDeriv (Slash Fwd (plainSlash TopSort) vpCat vpCat) (SemMod auxMod) emptyBag
+             , lexDeriv (Slash Fwd (plainSlash TopSort) vpCat (CatNP TopSort)) (SemTrans mainVp) emptyBag
+             ]
+
+      -- Copula "is" / "are" / "be" / "was" / "were":
+      -- Takes either predicative NP ("there will be an error", "`X` is `Y`") or predicative Adj ("the router is stateless")!
+      | tokLower `elem` ["is", "are", "be", "was", "were"] ->
+          let copNP = VPSem
+                { vpPredLemma     = "be"
+                , vpPredSurface   = tokSurface
+                , vpPredSpan      = tokSpan
+                , vpSubjReqSort   = TopSort
+                , vpSubjReqAnim   = AnimInanimatePassive
+                , vpAdvAnimOrigin = Nothing
+                , vpObjReqSort    = TopSort
+                , vpTheme         = Nothing
+                , vpObliques      = []
+                , vpAttaches      = []
+                , vpPolarity      = PolPos
+                , vpIsFaultVerb   = False
+                , vpIsSpecific    = False
+                , vpIsCopula      = True
+                , vpDomains       = Set.singleton "be"
+                }
+              adjCat = Slash Fwd (plainSlash TopSort) (CatN TopSort) (CatN TopSort)
+              beMod  = plainMod "be" Intersective TopSort AnimInanimatePassive Nothing False Nothing
+          in [ lexDeriv (Slash Fwd (plainSlash TopSort) vpCat (CatNP TopSort)) (SemTrans copNP) emptyBag
+             , lexDeriv (Slash Fwd (plainSlash TopSort) vpCat adjCat) (SemCopulaAdj PolPos) emptyBag
+             -- Passive auxiliary ("is rejected")
+             , lexDeriv (Slash Fwd (plainSlash TopSort) vpCat vpCat) (SemMod beMod) emptyBag
+             ]
+
+      -- 8. Prepositions (Controlled V-vs-N Attachment Supertags!)
+      | Just prepSpecs <- lookupPreposition tokLower ->
+          [ lexDeriv cat sem emptyBag | (cat, sem) <- prepSpecs ]
+
+      -- 9. Lexical Modifiers (Evaluative vs SubsectiveGradable vs Intersective + TCL Animacy!)
+      | Just AdjEntry { adjMode, adjReqSort, adjReqAnim, adjIsPrecond } <- lookupAdjectiveWith lexPol tokLower ->
+          let m      = plainMod tokLower adjMode adjReqSort adjReqAnim Nothing adjIsPrecond Nothing
+              adjDrv = lexDeriv (Slash Fwd (SlashMeta adjMode adjReqSort) (CatN adjReqSort) (CatN adjReqSort)) (SemMod m) emptyBag
+              -- Dual-category technical noun/adjective ("binary": `binary payload` vs `the original binary`)
+              dualNom =
+                [ d
+                | tokLower == "binary"
+                , d <- openClassSupertagsWith lexPol symTbl tokSurface tokLower tokFocused tokSpan
+                ]
+          in adjDrv : dualNom
+
+      | Just AdvEntry { advMode, advReqSort, advReqAnim } <- lookupAdverbWith lexPol tokLower ->
+          let m = plainMod tokLower advMode advReqSort advReqAnim Nothing False Nothing
+          in [ lexDeriv (Slash Fwd (SlashMeta advMode advReqSort) vpCat vpCat) (SemMod m) emptyBag
+             , lexDeriv (Slash Bwd (SlashMeta advMode advReqSort) vpCat vpCat) (SemMod m) emptyBag
+             ]
+
+      -- 10. Known Verbs (Transitive / Intransitive frames with selectional sorts & TCL animacy)
+      | Just vEntries <- lookupVerbFramesWith lexPol tokLower tokSurface focMark tokSpan ->
+          let nounFallback =
+                [ d
+                | tokLower `elem` dualNounVerbs
+                , d <- openClassSupertagsWith lexPol symTbl tokSurface tokLower tokFocused tokSpan
+                ]
+          in [ lexDeriv cat sem emptyBag | (cat, sem) <- vEntries ] <> nounFallback
+
+      -- 11. Open-class Morphological & Repository-Grounded Resolution
+      | otherwise -> openClassSupertagsWith lexPol symTbl tokSurface tokLower tokFocused tokSpan
+  where
+    focMark :: FocusMark
+    focMark = if tokFocused then RoothFocused else Unfocused
+
+    plainMod :: Text -> CollocMode -> OntoSort -> AnimacyGrade -> Maybe Polarity -> Bool -> Maybe Witness -> ModSem
+    plainMod lemma mode reqSort reqAnim mPol isPrecond mWit = ModSem
+      { msLemma      = lemma
+      , msSurface    = tokSurface
+      , msMode       = mode
+      , msReqSort    = reqSort
+      , msReqAnim    = reqAnim
+      , msPolarity   = mPol
+      , msPrecondAdj = isPrecond
+      , msWitness    = mWit
+      , msOblique    = Nothing
+      , msAttaches   = []
+      }
+
+    measureSupertags :: [Deriv]
+    measureSupertags =
       let wit = if "o(" `T.isPrefixOf` tokLower
                   then WAsymptotic tokSurface tokSpan
                   else WQuantitative tokSurface tokSpan
-          bag = emitWitness wit
-          modSem = ModSem tokLower tokSurface EvidentialQuant TopSort AnimInanimatePassive Nothing False (Just wit) Nothing
-          ent = EntityRef tokLower tokSurface (StdPrimitive tokSurface) Metric RoleObj [] tokSpan
+          bag    = emitWitness wit
+          modSem = plainMod tokLower EvidentialQuant TopSort AnimInanimatePassive Nothing False (Just wit)
+          ent = EntityRef
+            { entHeadLemma = tokLower
+            , entSurface   = tokSurface
+            , entStatus    = StdPrimitive tokSurface
+            , entSort      = Metric
+            , entRole      = RoleObj
+            , entMods      = []
+            , entFocus     = focMark
+            , entSpan      = tokSpan
+            }
       in [ lexDeriv (Slash Bwd (SlashMeta EvidentialQuant TopSort) vpCat vpCat) (SemMod modSem) bag
          , lexDeriv (Slash Fwd (SlashMeta EvidentialQuant TopSort) (CatN TopSort) (CatN TopSort)) (SemMod modSem) bag
          , lexDeriv (CatNP Metric) (SemNP ent False []) bag
          ]
 
-  -- 4. Alias Binding Markers ("hereafter", "called", "termed", "known as")
-  | tokLower `elem` ["hereafter", "called", "termed", "known as", "named"] =
-      [ lexDeriv CatAliasMarker SemAliasBind emptyBag ]
-
-  -- 5. Closed-class Determiners & Demonstratives
-  | tokLower `elem` ["the", "a", "an", "each", "every", "any", "all", "its", "their", "our", "your"] =
-      [ lexDeriv (Slash Fwd (plainSlash TopSort) (CatNP TopSort) (CatN TopSort))
-                 (SemDet tokLower (Just PolPos) Nothing)
-                 emptyBag
-      ]
-  | tokLower == "no" =
-      [ lexDeriv (Slash Fwd (plainSlash TopSort) (CatNP TopSort) (CatN TopSort))
-                 (SemDet "no" (Just PolNeg) Nothing)
-                 emptyBag
-      ]
-  -- Ambiguous Bare vs Determiner Demonstratives ("this", "that", "these", "those")
-  -- King (2001): complex demonstrative `this N` is sortally restricted (NP/N),
-  -- whereas bare `this` is discourse-deictic NP[Deictic (BareDemonstrative)].
-  | tokLower `elem` ["this", "that", "these", "those"] =
-      let bareEnt = EntityRef tokLower tokSurface (Deictic (BareDemonstrative tokLower)) TopSort RoleSubj [] tokSpan
-      in [ lexDeriv (Slash Fwd (plainSlash TopSort) (CatNP TopSort) (CatN TopSort))
-                    (SemDet tokLower (Just PolPos) (Just (DetDemonstrative tokLower)))
-                    emptyBag
-         , lexDeriv (CatNP TopSort) (SemNP bareEnt False []) emptyBag
-         ]
-
-  -- 6. Pronouns, Discourse Participants & Expletive "there"
-  | tokLower `elem` ["it", "they", "them"] =
-      let ent = EntityRef tokLower tokSurface (Deictic (PersonalAnaphor tokLower)) TopSort RoleSubj [] tokSpan
-      in [ lexDeriv (CatNP TopSort) (SemNP ent False []) emptyBag ]
-  | tokLower `elem` ["i", "we", "you"] =
-      let ent = EntityRef tokLower tokSurface (Deictic (DiscourseParticipant tokLower)) Agent RoleSubj [] tokSpan
-      in [ lexDeriv (CatNP Agent) (SemNP ent False []) emptyBag ]
-  | tokLower == "there" =
-      let ent = EntityRef "there" tokSurface (StdPrimitive "there") TopSort RoleSubj [] tokSpan
-      in [ lexDeriv (CatNP TopSort) (SemNP ent False []) emptyBag ]
-
-  -- 7. Conditional Subordinators & Discourse Connectives
-  | tokLower `elem` ["if", "when", "whenever"] =
-      [ lexDeriv (Slash Fwd (plainSlash TopSort) (Slash Fwd (plainSlash TopSort) CatS CatS) CatS)
-                 (SemCondSub False)
-                 emptyBag
-      , lexDeriv (Slash Fwd (plainSlash TopSort) (Slash Bwd (plainSlash TopSort) CatS CatS) CatS)
-                 (SemCondSub False)
-                 emptyBag
-      ]
-  | tokLower == "unless" =
-      [ lexDeriv (Slash Fwd (plainSlash TopSort) (Slash Fwd (plainSlash TopSort) CatS CatS) CatS)
-                 (SemCondSub True)
-                 emptyBag
-      , lexDeriv (Slash Fwd (plainSlash TopSort) (Slash Bwd (plainSlash TopSort) CatS CatS) CatS)
-                 (SemCondSub True)
-                 emptyBag
-      ]
-  | Just rel <- lookupDiscourseAdv tokLower =
-      let m = ModSem tokLower tokSurface Intersective TopSort AnimInanimatePassive Nothing False Nothing Nothing
-      in [ lexDeriv (Slash Fwd (plainSlash TopSort) CatS CatS) (SemDiscourseMod rel) emptyBag ]
-         <> [ lexDeriv (Slash Fwd (plainSlash TopSort) vpCat vpCat) (SemMod m) emptyBag
-            | tokLower `elem` ["also", "then", "instead"]
-            ]
-         <> [ lexDeriv (Slash Bwd (plainSlash TopSort) vpCat vpCat) (SemMod m) emptyBag
-            | tokLower `elem` ["also", "then", "instead"]
-            ]
-  | Just rel <- lookupCoordinator tokLower =
-      [ lexDeriv (Slash Fwd (plainSlash TopSort) (Slash Bwd (plainSlash TopSort) CatS CatS) CatS)
-                 (SemCoordConj rel)
-                 emptyBag
-      ]
-
-  -- 8. Auxiliaries, Modals, Copulas, and Negation
-  | tokLower `elem` ["not", "never"] =
-      let m = ModSem tokLower tokSurface Intersective TopSort AnimInanimatePassive (Just PolNeg) False Nothing Nothing
-      in [ lexDeriv (Slash Fwd (plainSlash TopSort) vpCat vpCat) (SemMod m) emptyBag ]
-
-  | tokLower `elem` ["will", "can", "could", "must", "should", "may", "might", "would", "shall"] =
-      let m = ModSem tokLower tokSurface Intersective TopSort AnimInanimatePassive Nothing False Nothing Nothing
-      in [ lexDeriv (Slash Fwd (plainSlash TopSort) vpCat vpCat) (SemMod m) emptyBag ]
-
-  -- "do" / "does" / "did": BOTH auxiliary (VP/VP) AND light main verb ((S\NP)/NP)!
-  -- Handles BOTH `"I do this."` (main verb!) and `"I do not do this."` / `"It does not accept XML."` (auxiliary!)
-  | tokLower `elem` ["do", "does", "did"] =
-      let auxMod = ModSem "do" tokSurface Intersective TopSort AnimInanimatePassive Nothing False Nothing Nothing
-          mainVp = VPSem "do" tokSurface tokSpan Agent AnimTeleoAutomaton Nothing TopSort Nothing [] [] PolPos False False False (Set.singleton "do")
-      in [ lexDeriv (Slash Fwd (plainSlash TopSort) vpCat vpCat) (SemMod auxMod) emptyBag
-         , lexDeriv (Slash Fwd (plainSlash TopSort) vpCat (CatNP TopSort)) (SemTrans mainVp) emptyBag
-         ]
-
-  -- Copula "is" / "are" / "be" / "was" / "were":
-  -- Takes either predicative NP ("there will be an error", "`X` is `Y`") or predicative Adj ("the router is stateless")!
-  | tokLower `elem` ["is", "are", "be", "was", "were"] =
-      let copNP = VPSem "be" tokSurface tokSpan TopSort AnimInanimatePassive Nothing TopSort Nothing [] [] PolPos False False True (Set.singleton "be")
-          adjCat = Slash Fwd (plainSlash TopSort) (CatN TopSort) (CatN TopSort)
-      in [ lexDeriv (Slash Fwd (plainSlash TopSort) vpCat (CatNP TopSort)) (SemTrans copNP) emptyBag
-         , lexDeriv (Slash Fwd (plainSlash TopSort) vpCat adjCat) (SemCopulaAdj PolPos) emptyBag
-         -- Passive auxiliary ("is rejected")
-         , lexDeriv (Slash Fwd (plainSlash TopSort) vpCat vpCat)
-                    (SemMod (ModSem "be" tokSurface Intersective TopSort AnimInanimatePassive Nothing False Nothing Nothing))
-                    emptyBag
-         ]
-
-  -- 9. Prepositions (Controlled V-vs-N Attachment Supertags!)
-  | Just prepSpecs <- lookupPreposition tokLower =
-      [ lexDeriv cat sem emptyBag | (cat, sem) <- prepSpecs ]
-
-  -- 10. Lexical Modifiers (Evaluative vs SubsectiveGradable vs Intersective + TCL Animacy!)
-  | Just (mode, reqSort, reqAnim, isPrecond) <- lookupAdjectiveWith lexPol tokLower =
-      let m = ModSem tokLower tokSurface mode reqSort reqAnim Nothing isPrecond Nothing Nothing
-          adjDrv = lexDeriv (Slash Fwd (SlashMeta mode reqSort) (CatN reqSort) (CatN reqSort)) (SemMod m) emptyBag
-          -- Dual-category technical noun/adjective ("binary": `binary payload` vs `the original binary`)
-          dualNom =
-            [ d
-            | tokLower == "binary"
-            , d <- openClassSupertagsWith lexPol symTbl tokSurface tokLower tokFocused tokSpan
-            ]
-      in adjDrv : dualNom
-
-  | Just (mode, reqSort, reqAnim) <- lookupAdverbWith lexPol tokLower =
-      let m = ModSem tokLower tokSurface mode reqSort reqAnim Nothing False Nothing Nothing
-      in [ lexDeriv (Slash Fwd (SlashMeta mode reqSort) vpCat vpCat) (SemMod m) emptyBag
-         , lexDeriv (Slash Bwd (SlashMeta mode reqSort) vpCat vpCat) (SemMod m) emptyBag
-         ]
-
-  -- 11. Known Verbs (Transitive / Intransitive frames with selectional sorts & TCL animacy)
-  | Just vEntries <- lookupVerbFramesWith lexPol tokLower tokSurface tokSpan =
-      let nounFallback =
-            [ d
-            | tokLower `elem` dualNounVerbs
-            , d <- openClassSupertagsWith lexPol symTbl tokSurface tokLower tokFocused tokSpan
-            ]
-      in [ lexDeriv cat sem emptyBag | (cat, sem) <- vEntries ] <> nounFallback
-
-  -- 12. Open-class Morphological & Repository-Grounded Resolution
-  | otherwise = openClassSupertagsWith lexPol symTbl tokSurface tokLower tokFocused tokSpan
-  where
+    lexDeriv :: Cat -> SemVal -> CoeffectBag -> Deriv
     lexDeriv cat sem bag = Deriv
       { drvCat     = cat
       , drvSem     = sem
@@ -421,196 +755,255 @@ supertagTokenWith lexPol symTbl Token {..}
       , drvEffects = bag
       }
 
-isMeasureToken :: Text -> Text -> Bool
-isMeasureToken surf low
+measureUnitSuffixes :: [Text]
+measureUnitSuffixes =
+  [ "ms", "us", "ns", "sec", "s", "kb", "mb", "gb"
+  , "bytes", "retries", "threads", "ops", "rps", "%", "bits", "bit"
+  ]
+
+hasNumericUnit :: Text -> Bool
+hasNumericUnit txt = any matchUnit measureUnitSuffixes
+  where
+    matchUnit unit =
+      unit `T.isSuffixOf` txt
+      && isNumericLiteral (T.strip (T.dropEnd (T.length unit) txt))
+
+stripComparatorPrefix :: Text -> Maybe Text
+stripComparatorPrefix txt
+  | "<=" `T.isPrefixOf` txt = Just (T.drop 2 txt)
+  | ">=" `T.isPrefixOf` txt = Just (T.drop 2 txt)
+  | "<"  `T.isPrefixOf` txt = Just (T.drop 1 txt)
+  | ">"  `T.isPrefixOf` txt = Just (T.drop 1 txt)
+  | "~"  `T.isPrefixOf` txt = Just (T.drop 1 txt)
+  | otherwise               = Nothing
+
+isMeasureToken :: Text -> Bool
+isMeasureToken low
   | "o(" `T.isPrefixOf` low && ")" `T.isSuffixOf` low = True
-  | any (`T.isPrefixOf` low) ["<", "<=", ">", ">=", "~"] && T.any isDigit low = True
-  | T.any isDigit low && any (`T.isSuffixOf` low)
-      ["ms", "us", "ns", "s", "kb", "mb", "gb", "bytes", "retries", "threads", "rps", "%", "bit"] = True
+  | Just rest <- stripComparatorPrefix low =
+      isNumericLiteral rest || hasNumericUnit rest
+  | hasNumericUnit low = True
   | low `elem` ["400", "401", "403", "404", "409", "422", "429", "500", "502", "503", "504"] = True
-  | "/" `T.isPrefixOf` surf && T.length surf > 2 = True
   | otherwise = False
 
+discourseAdvMap :: Map Text RhetoricalRel
+discourseAdvMap = Map.fromList
+  [ ("however",       RContrast)
+  , ("conversely",    RContrast)
+  , ("instead",       RContrast)
+  , ("nevertheless",  RConcession)
+  , ("nonetheless",   RConcession)
+  , ("therefore",     RCauseResult)
+  , ("thus",          RCauseResult)
+  , ("consequently",  RCauseResult)
+  , ("specifically",  RElaboration)
+  , ("namely",        RElaboration)
+  , ("for example",   RElaboration)
+  , ("in particular", RElaboration)
+  , ("furthermore",   RContinuation)
+  , ("moreover",      RContinuation)
+  , ("additionally",  RContinuation)
+  , ("also",          RContinuation)
+  , ("then",          RContinuation)
+  ]
+
 lookupDiscourseAdv :: Text -> Maybe RhetoricalRel
-lookupDiscourseAdv = \case
-  "however"       -> Just RContrast
-  "conversely"    -> Just RContrast
-  "instead"       -> Just RContrast
-  "nevertheless"  -> Just RConcession
-  "nonetheless"   -> Just RConcession
-  "therefore"     -> Just RCauseResult
-  "thus"          -> Just RCauseResult
-  "consequently"  -> Just RCauseResult
-  "specifically"  -> Just RElaboration
-  "namely"        -> Just RElaboration
-  "for example"   -> Just RElaboration
-  "in particular" -> Just RElaboration
-  "furthermore"   -> Just RContinuation
-  "moreover"      -> Just RContinuation
-  "additionally"  -> Just RContinuation
-  "also"          -> Just RContinuation
-  "then"          -> Just RContinuation
-  _               -> Nothing
+lookupDiscourseAdv w = Map.lookup w discourseAdvMap
+
+coordinatorMap :: Map Text RhetoricalRel
+coordinatorMap = Map.fromList
+  [ ("and",      RContinuation)
+  , ("but",      RContrast)
+  , ("yet",      RContrast)
+  , ("whereas",  RContrast)
+  , ("while",    RContrast)
+  , ("although", RConcession)
+  , ("though",   RConcession)
+  , ("because",  RCauseResult)
+  , ("since",    RCauseResult)
+  , ("except",   RException)
+  ]
 
 lookupCoordinator :: Text -> Maybe RhetoricalRel
-lookupCoordinator = \case
-  "and"      -> Just RContinuation
-  "but"      -> Just RContrast
-  "yet"      -> Just RContrast
-  "whereas"  -> Just RContrast
-  "while"    -> Just RContrast
-  "although" -> Just RConcession
-  "though"   -> Just RConcession
-  "because"  -> Just RCauseResult
-  "since"    -> Just RCauseResult
-  "except"   -> Just RException
-  _          -> Nothing
+lookupCoordinator w = Map.lookup w coordinatorMap
 
-lookupPreposition :: Text -> Maybe [(Cat, SemVal)]
-lookupPreposition = \case
+prepositionMap :: Map Text [(Cat, SemVal)]
+prepositionMap = Map.fromList $
   -- Mechanistic / Instrumental prepositions (VP-attaching, supply WMechanistic witness!)
-  p | p `elem` ["by", "via", "using", "through"] ->
-      Just [ ( Slash Fwd (plainSlash TopSort) (Slash Bwd (plainSlash TopSort) vpCat vpCat) (CatNP TopSort)
-             , SemPrep p Intersective TopSort True
-             )
-           ]
+  [ ( p
+    , [ ( Slash Fwd (plainSlash TopSort) (Slash Bwd (plainSlash TopSort) vpCat vpCat) (CatNP TopSort)
+        , SemPrep p Intersective TopSort True
+        )
+      ]
+    )
+  | p <- ["by", "via", "using", "through"]
+  ]
+  <>
   -- Temporal / Quantitative bound prepositions (VP-attaching, supply EvidentialQuant!)
-  p | p `elem` ["within", "under", "in"] ->
-      Just [ ( Slash Fwd (SlashMeta EvidentialQuant TopSort) (Slash Bwd (SlashMeta EvidentialQuant TopSort) vpCat vpCat) (CatNP TopSort)
-             , SemPrep p EvidentialQuant TopSort False
-             )
-           ]
+  [ ( p
+    , [ ( Slash Fwd (SlashMeta EvidentialQuant TopSort) (Slash Bwd (SlashMeta EvidentialQuant TopSort) vpCat vpCat) (CatNP TopSort)
+        , SemPrep p EvidentialQuant TopSort False
+        )
+      ]
+    )
+  | p <- ["within", "under", "in"]
+  ]
+  <>
   -- Purely Adnominal prepositions ("of")
-  "of" ->
-      Just [ ( Slash Fwd (plainSlash TopSort) (Slash Bwd (plainSlash TopSort) (CatN TopSort) (CatN TopSort)) (CatNP TopSort)
-             , SemPrep "of" Intersective TopSort False
-             )
-           ]
+  [ ( "of"
+    , [ ( Slash Fwd (plainSlash TopSort) (Slash Bwd (plainSlash TopSort) (CatN TopSort) (CatN TopSort)) (CatNP TopSort)
+        , SemPrep "of" Intersective TopSort False
+        )
+      ]
+    )
+  ]
+  <>
+  [ ( p
+    , [ ( Slash Fwd (plainSlash TopSort) (Slash Bwd (plainSlash TopSort) vpCat vpCat) (CatNP TopSort)
+        , SemPrep p Intersective TopSort False
+        )
+      ]
+    )
+  | p <- ["to", "into", "against"]
+  ]
+  <>
   -- Classic V-vs-N Attachment Ambiguity Prepositions ("with", "for", "from", "on")!
   -- Generates BOTH VP-adjunct and N-adjunct supertags so genuine attachment ambiguity is caught!
-  p | p `elem` ["to", "into", "against"] ->
-      Just [ ( Slash Fwd (plainSlash TopSort) (Slash Bwd (plainSlash TopSort) vpCat vpCat) (CatNP TopSort)
-             , SemPrep p Intersective TopSort False
-             )
-           ]
-  p | p `elem` ["with", "for", "from", "on", "without", "other than"] ->
-      Just [ ( Slash Fwd (plainSlash TopSort) (Slash Bwd (plainSlash TopSort) vpCat vpCat) (CatNP TopSort)
-             , SemPrep p Intersective TopSort (p == "with")
-             )
-           , ( Slash Fwd (plainSlash TopSort) (Slash Bwd (plainSlash TopSort) (CatN TopSort) (CatN TopSort)) (CatNP TopSort)
-             , SemPrep p Intersective TopSort False
-             )
-           ]
-  _ -> Nothing
+  [ ( p
+    , [ ( Slash Fwd (plainSlash TopSort) (Slash Bwd (plainSlash TopSort) vpCat vpCat) (CatNP TopSort)
+        , SemPrep p Intersective TopSort (p == "with")
+        )
+      , ( Slash Fwd (plainSlash TopSort) (Slash Bwd (plainSlash TopSort) (CatN TopSort) (CatN TopSort)) (CatNP TopSort)
+        , SemPrep p Intersective TopSort False
+        )
+      ]
+    )
+  | p <- ["with", "for", "from", "on", "without", "other than"]
+  ]
+
+lookupPreposition :: Text -> Maybe [(Cat, SemVal)]
+lookupPreposition w = Map.lookup w prepositionMap
 
 -- | Policy-aware adjective lookup honoring `[lexicon]` allow/deny modifiers.
-lookupAdjectiveWith :: LexiconPolicy -> Text -> Maybe (CollocMode, OntoSort, AnimacyGrade, Bool)
-lookupAdjectiveWith LexiconPolicy {..} w
-  | isJustAdj || not ("ly" `T.isSuffixOf` w)
-  , Set.member w lpAllowModifiers =
-      Just (Intersective, TopSort, AnimInanimatePassive, False)
-  | isJustAdj || not ("ly" `T.isSuffixOf` w)
-  , Set.member w lpDenyEvaluatives =
-      Just (EvaluativeSpeaker, TopSort, AnimInanimatePassive, False)
-  | otherwise = lookupAdjective w
-  where
-    isJustAdj = case lookupAdjective w of Just _ -> True; Nothing -> False
+lookupAdjectiveWith :: LexiconPolicy -> Text -> Maybe AdjEntry
+lookupAdjectiveWith LexiconPolicy { lpAllowModifiers, lpDenyEvaluatives } w =
+  let mBase = lookupAdjective w
+      isJustAdj = case mBase of
+        Just {} -> True
+        Nothing -> False
+  in if (isJustAdj || not ("ly" `T.isSuffixOf` w)) && Set.member w lpAllowModifiers
+       then Just (AdjEntry Intersective TopSort AnimInanimatePassive False)
+       else if (isJustAdj || not ("ly" `T.isSuffixOf` w)) && Set.member w lpDenyEvaluatives
+         then Just (AdjEntry EvaluativeSpeaker TopSort AnimInanimatePassive False)
+         else mBase
 
--- | Lexical adjective classification:
--- (CollocMode, RequiredHeadSort, RequiredTCLAnimacy, IsPrecondViolationAdj).
-lookupAdjective :: Text -> Maybe (CollocMode, OntoSort, AnimacyGrade, Bool)
-lookupAdjective = \case
+adjectiveMap :: Map Text AdjEntry
+adjectiveMap = Map.fromList $
   -- 0. Anthropomorphic / Psychological / Somatic Adjectives (TCL AnimSentient / AnimSomatic!)
-  w | w `elem`
+  [ (w, AdjEntry Intersective TopSort AnimSentient False)
+  | w <-
       [ "smart", "intelligent", "clever", "aware", "conscious", "eager"
       , "happy", "friendly", "polite", "confused", "reluctant", "willing"
       , "dumb", "opinionated", "curious", "obedient"
-      ] -> Just (Intersective, TopSort, AnimSentient, False)
-  w | w `elem`
-      [ "lazy", "alive", "dead", "hungry", "healthy", "orphan", "zombie" ] ->
-      Just (Intersective, TopSort, AnimSomatic, False)
-
+      ]
+  ]
+  <>
+  [ (w, AdjEntry Intersective TopSort AnimSomatic False)
+  | w <- ["lazy", "alive", "dead", "hungry", "healthy", "orphan", "zombie"]
+  ]
+  <>
   -- 1. Speaker-oriented Evaluative / Promotional Slop (Mode = EvaluativeSpeaker)
-  w | w `elem`
+  [ (w, AdjEntry EvaluativeSpeaker TopSort AnimInanimatePassive False)
+  | w <-
       [ "robust", "seamless", "clean", "elegant", "graceful", "comprehensive"
       , "modern", "intuitive", "flexible", "powerful", "streamlined", "holistic"
       , "cutting-edge", "effortless", "reliable", "resilient", "sophisticated"
       , "ergonomic", "world-class", "battle-tested", "first-class", "rich"
-      ] -> Just (EvaluativeSpeaker, TopSort, AnimInanimatePassive, False)
-
+      ]
+  ]
+  <>
   -- 2. Subsective Relative-Gradable Modifiers (Mode = SubsectiveGradable; Kennedy 2007)
-  w | w `elem`
+  [ (w, AdjEntry SubsectiveGradable TopSort AnimInanimatePassive False)
+  | w <-
       [ "fast", "quick", "rapid", "lightweight", "compact", "tiny", "small"
       , "large", "heavy", "scalable", "efficient", "low-latency", "high-throughput"
       , "minimal", "short", "long", "brief"
-      ] -> Just (SubsectiveGradable, TopSort, AnimInanimatePassive, False)
-
+      ]
+  ]
+  <>
   -- 3. Precondition-Violation Intersective Adjectives (trigger InfoPrecondViolation!)
-  w | w `elem`
+  [ (w, AdjEntry Intersective Data AnimInanimatePassive True)
+  | w <-
       [ "nonexistent", "non-existent", "invalid", "malformed", "missing"
       , "unknown", "unrecognized", "unauthenticated", "null", "out-of-bounds"
-      ] -> Just (Intersective, Data, AnimInanimatePassive, True)
-  "empty" -> Just (Intersective, Artifact, AnimInanimatePassive, True)
-
+      ]
+  ]
+  <>
+  [ ("empty", AdjEntry Intersective Artifact AnimInanimatePassive True) ]
+  <>
   -- 4. Strictly Sort-Restricted Technical Intersective Adjectives (test T-Subsort!)
-  "asynchronous" -> Just (Intersective, Eventuality, AnimInanimatePassive, False)
-  "async"        -> Just (Intersective, Eventuality, AnimInanimatePassive, False)
-  "synchronous"  -> Just (Intersective, Eventuality, AnimInanimatePassive, False)
-  "immutable"    -> Just (Intersective, Data,        AnimInanimatePassive, False)
-  "mutable"      -> Just (Intersective, Data,        AnimInanimatePassive, False)
-  "stateless"    -> Just (Intersective, Component,   AnimInanimatePassive, False)
-  "stateful"     -> Just (Intersective, Component,   AnimInanimatePassive, False)
-  "idempotent"   -> Just (Intersective, Process,     AnimInanimatePassive, False)
-  "utf-8"        -> Just (Intersective, Data,        AnimInanimatePassive, False)
-  "binary"       -> Just (Intersective, Data,        AnimInanimatePassive, False)
-  "static"       -> Just (Intersective, Artifact,    AnimInanimatePassive, False)
-  "deterministic"-> Just (Intersective, Artifact,    AnimInanimatePassive, False)
-  "atomic"       -> Just (Intersective, Process,     AnimInanimatePassive, False)
-  "typed"        -> Just (Intersective, Artifact,    AnimInanimatePassive, False)
-  "valid"        -> Just (Intersective, Data,        AnimInanimatePassive, False)
-  "optional"     -> Just (Intersective, Data,        AnimInanimatePassive, False)
-  "strict"       -> Just (Intersective, TopSort,     AnimInanimatePassive, False)
-  "internal"     -> Just (Intersective, Component,   AnimInanimatePassive, False)
-  "external"     -> Just (Intersective, Component,   AnimInanimatePassive, False)
-  "incoming"     -> Just (Intersective, Data,        AnimInanimatePassive, False)
-  "receiving"    -> Just (Intersective, Component,   AnimInanimatePassive, False)
-  w | w `elem`
+  [ ("asynchronous",  AdjEntry Intersective Eventuality AnimInanimatePassive False)
+  , ("async",         AdjEntry Intersective Eventuality AnimInanimatePassive False)
+  , ("synchronous",   AdjEntry Intersective Eventuality AnimInanimatePassive False)
+  , ("immutable",     AdjEntry Intersective Data        AnimInanimatePassive False)
+  , ("mutable",       AdjEntry Intersective Data        AnimInanimatePassive False)
+  , ("stateless",     AdjEntry Intersective Component   AnimInanimatePassive False)
+  , ("stateful",      AdjEntry Intersective Component   AnimInanimatePassive False)
+  , ("idempotent",    AdjEntry Intersective Process     AnimInanimatePassive False)
+  , ("utf-8",         AdjEntry Intersective Data        AnimInanimatePassive False)
+  , ("binary",        AdjEntry Intersective Data        AnimInanimatePassive False)
+  , ("static",        AdjEntry Intersective Artifact    AnimInanimatePassive False)
+  , ("deterministic", AdjEntry Intersective Artifact    AnimInanimatePassive False)
+  , ("atomic",        AdjEntry Intersective Process     AnimInanimatePassive False)
+  , ("typed",         AdjEntry Intersective Artifact    AnimInanimatePassive False)
+  , ("valid",         AdjEntry Intersective Data        AnimInanimatePassive False)
+  , ("optional",      AdjEntry Intersective Data        AnimInanimatePassive False)
+  , ("strict",        AdjEntry Intersective TopSort     AnimInanimatePassive False)
+  , ("internal",      AdjEntry Intersective Component   AnimInanimatePassive False)
+  , ("external",      AdjEntry Intersective Component   AnimInanimatePassive False)
+  , ("incoming",      AdjEntry Intersective Data        AnimInanimatePassive False)
+  , ("receiving",     AdjEntry Intersective Component   AnimInanimatePassive False)
+  ]
+  <>
+  [ (w, AdjEntry Intersective TopSort AnimInanimatePassive False)
+  | w <-
       [ "exogenous", "endogenous", "syntactic", "semantic", "pragmatic"
       , "discourse", "lexical", "formal", "technical", "inline", "bare"
       , "complex", "contrastive", "verified", "grounded", "configured"
       , "weighted", "statistical", "heuristic", "active", "analytical"
       , "monolithic", "monotonic", "quantitative", "mechanistic", "primary"
       , "academic", "bibliographic", "closed-world"
-      ] -> Just (Intersective, TopSort, AnimInanimatePassive, False)
-  _              -> Nothing
+      ]
+  ]
 
-lookupAdverbWith :: LexiconPolicy -> Text -> Maybe (CollocMode, OntoSort, AnimacyGrade)
-lookupAdverbWith lp@LexiconPolicy {..} w
-  | Set.member w lpAllowModifiers =
-      Just (Intersective, TopSort, AnimInanimatePassive)
-  | Set.member w lpDenyEvaluatives =
-      Just (EvaluativeSpeaker, TopSort, AnimInanimatePassive)
-  | "ly" `T.isSuffixOf` w && T.length w > 4
-  , Nothing <- lookupAdverb w
-  , Just (m, _, anim, _) <- lookupAdjectiveWith lp (T.dropEnd 2 w) =
-      Just (m, TopSort, anim)
-  | otherwise = lookupAdverb w
+-- | Lexical adjective classification.
+lookupAdjective :: Text -> Maybe AdjEntry
+lookupAdjective w = Map.lookup w adjectiveMap
 
-lookupAdverb :: Text -> Maybe (CollocMode, OntoSort, AnimacyGrade)
-lookupAdverb w
+explicitAdverbMap :: Map Text AdvEntry
+explicitAdverbMap = Map.fromList $
   -- Subject-oriented psychological / volitional adverbs (percolate \pi_{subj} = AnimSentient!)
-  | w `elem`
+  [ (w, AdvEntry Intersective TopSort AnimSentient)
+  | w <-
       [ "eagerly", "happily", "willingly", "reluctantly", "blindly"
       , "cleverly", "politely", "smartly", "carefully", "consciously", "knowingly"
-      ] = Just (Intersective, TopSort, AnimSentient)
-  | w `elem`
+      ]
+  ]
+  <>
+  [ (w, AdvEntry EvaluativeSpeaker TopSort AnimInanimatePassive)
+  | w <-
       [ "gracefully", "seamlessly", "cleanly", "elegantly", "effortlessly"
       , "properly", "smoothly", "robustly", "neatly", "reliably", "effectively"
       , "transparently", "intuitively", "naturally", "simply", "easily"
-      ] = Just (EvaluativeSpeaker, TopSort, AnimInanimatePassive)
-  | w `elem` ["quickly", "rapidly", "efficiently", "compactly", "lightly"] =
-      Just (SubsectiveGradable, TopSort, AnimInanimatePassive)
-  | w `elem`
+      ]
+  ]
+  <>
+  [ (w, AdvEntry SubsectiveGradable TopSort AnimInanimatePassive)
+  | w <- ["quickly", "rapidly", "efficiently", "compactly", "lightly"]
+  ]
+  <>
+  [ (w, AdvEntry Intersective TopSort AnimInanimatePassive)
+  | w <-
       [ "synchronously", "asynchronously", "atomically", "deterministically"
       , "statically", "strictly", "recursively", "incrementally", "directly"
       , "optionally", "automatically", "manually", "locally", "globally"
@@ -618,35 +1011,57 @@ lookupAdverb w
       , "exclusively", "compositionally", "monotonically", "dynamically"
       , "lexically", "syntactically", "semantically", "pragmatically", "formally"
       , "typographically", "orthographically", "externally", "internally"
-      ] =
-      Just (Intersective, TopSort, AnimInanimatePassive)
+      ]
+  ]
+
+lookupAdverbWith :: LexiconPolicy -> Text -> Maybe AdvEntry
+lookupAdverbWith lp@LexiconPolicy { lpAllowModifiers, lpDenyEvaluatives } w
+  | Set.member w lpAllowModifiers =
+      Just (AdvEntry Intersective TopSort AnimInanimatePassive)
+  | Set.member w lpDenyEvaluatives =
+      Just (AdvEntry EvaluativeSpeaker TopSort AnimInanimatePassive)
   | "ly" `T.isSuffixOf` w && T.length w > 4 =
       let stem = T.dropEnd 2 w
-      in case lookupAdjective stem of
-           Just (m, _, anim, _) -> Just (m, TopSort, anim)
-           Nothing              -> Just (EvaluativeSpeaker, TopSort, AnimInanimatePassive)
-  | otherwise = Nothing
+      in if Set.member stem lpAllowModifiers
+           then Just (AdvEntry Intersective TopSort AnimInanimatePassive)
+           else if Set.member stem lpDenyEvaluatives
+             then Just (AdvEntry EvaluativeSpeaker TopSort AnimInanimatePassive)
+             else case Map.lookup w explicitAdverbMap of
+               Just entry -> Just entry
+               Nothing -> case lookupAdjectiveWith lp stem of
+                 Just AdjEntry { adjMode, adjReqAnim } ->
+                   Just (AdvEntry adjMode TopSort adjReqAnim)
+                 Nothing ->
+                   Just (AdvEntry EvaluativeSpeaker TopSort AnimInanimatePassive)
+  | otherwise = Map.lookup w explicitAdverbMap
 
-lookupVerbFramesWith :: LexiconPolicy -> Text -> Text -> Span -> Maybe [(Cat, SemVal)]
-lookupVerbFramesWith lexPol low surf sp =
+lookupAdverb :: Text -> Maybe AdvEntry
+lookupAdverb = lookupAdverbWith emptyLexiconPolicy
+
+lookupVerbFramesWith :: LexiconPolicy -> Text -> Text -> FocusMark -> Span -> Maybe [(Cat, SemVal)]
+lookupVerbFramesWith lexPol low surf focMark sp =
   case lookupVerbEntryWith lexPol (lemmatizeVerb low) of
-    Just (lemma, subjSort, subjAnim, objSort, isTr, isIntr, isFault) ->
-      let baseVP = VPSem
-            { vpPredLemma     = lemma
+    Just VerbEntry { veLemma, veSubjSort, veSubjAnim, veValency, veIsFault } ->
+      let (objSort, isTr, isIntr) = case veValency of
+            ValTransitive s     -> (s, True, False)
+            ValIntransitive     -> (TopSort, False, True)
+            ValAmbitransitive s -> (s, True, True)
+          baseVP = VPSem
+            { vpPredLemma     = veLemma
             , vpPredSurface   = surf
             , vpPredSpan      = sp
-            , vpSubjReqSort   = subjSort
-            , vpSubjReqAnim   = subjAnim
+            , vpSubjReqSort   = veSubjSort
+            , vpSubjReqAnim   = veSubjAnim
             , vpAdvAnimOrigin = Nothing
             , vpObjReqSort    = objSort
             , vpTheme         = Nothing
             , vpObliques      = []
             , vpAttaches      = []
             , vpPolarity      = PolPos
-            , vpIsFaultVerb   = isFault
+            , vpIsFaultVerb   = veIsFault
             , vpIsSpecific    = False
             , vpIsCopula      = False
-            , vpDomains       = Set.singleton lemma
+            , vpDomains       = Set.singleton veLemma
             }
           isGerundForm = "ing" `T.isSuffixOf` low && T.length low > 5
           -- Participial `-ing` tokens project as gerund Process nominals rather than
@@ -660,25 +1075,33 @@ lookupVerbFramesWith lexPol low surf sp =
             [ (vpCat, SemVP baseVP)
             | isIntr && not isGerundForm
             ]
+          gerundEnt = EntityRef
+            { entHeadLemma = veLemma
+            , entSurface   = surf
+            , entStatus    = StdPrimitive veLemma
+            , entSort      = Process
+            , entRole      = RoleObj
+            , entMods      = []
+            , entFocus     = focMark
+            , entSpan      = sp
+            }
           gerundEntries
             | isGerundForm =
-                [ (Slash Fwd (plainSlash objSort) (CatNP Process) (CatNP objSort), SemGerund lemma)
+                [ (Slash Fwd (plainSlash objSort) (CatNP Process) (CatNP objSort), SemGerund veLemma)
                 | isTr
                 ]
-                <> [ (CatNP Process, SemNP (EntityRef lemma surf (StdPrimitive lemma) Process RoleObj [] (dummySpan "")) False [])
-                   ]
+                <> [ (CatNP Process, SemNP gerundEnt False []) ]
             | otherwise = []
       in Just (trEntry <> intrEntry <> gerundEntries)
     Nothing -> Nothing
 
-lookupVerbEntryWith :: LexiconPolicy -> Text -> Maybe (Text, OntoSort, AnimacyGrade, OntoSort, Bool, Bool, Bool)
-lookupVerbEntryWith LexiconPolicy {..} lemma
+lookupVerbEntryWith :: LexiconPolicy -> Text -> Maybe VerbEntry
+lookupVerbEntryWith LexiconPolicy { lpDenyAnthropomorphicVerbs } lemma
   | Set.member lemma lpDenyAnthropomorphicVerbs =
-      Just (lemma, TopSort, AnimSentient, TopSort, True, True, False)
+      Just (VerbEntry lemma TopSort AnimSentient (ValAmbitransitive TopSort) False)
   | otherwise = lookupVerbEntry lemma
 
--- | Subcategorization & TCL Animacy Presupposition Lexicon:
--- (lemma, SubjSort, SubjAnimacyReq, ObjSort, Transitive?, Intransitive?, IsFaultPredicate?)
+-- | Subcategorization & TCL Animacy Presupposition Lexicon.
 dualNounVerbs :: [Text]
 dualNounVerbs =
   [ "check", "checks", "rule", "rules", "route", "routes", "run", "runs"
@@ -689,130 +1112,155 @@ dualNounVerbs =
   , "cache", "caches", "store", "stores", "index", "indexes", "indices"
   ]
 
-lookupVerbEntry :: Text -> Maybe (Text, OntoSort, AnimacyGrade, OntoSort, Bool, Bool, Bool)
-lookupVerbEntry = \case
-  -- A. Somatic / Corporal / Posture / Perception Verbs (AnimSomatic: "a directory holds files"!)
-  "hold"       -> Just ("hold",       TopSort,   AnimSomatic,          TopSort,  True,  False, False)
-  "live"       -> Just ("live",       TopSort,   AnimSomatic,          TopSort,  False, True,  False)
-  "sit"        -> Just ("sit",        TopSort,   AnimSomatic,          TopSort,  False, True,  False)
-  "reside"     -> Just ("reside",     TopSort,   AnimSomatic,          TopSort,  False, True,  False)
-  "grab"       -> Just ("grab",       TopSort,   AnimSomatic,          TopSort,  True,  False, False)
-  "swallow"    -> Just ("swallow",    TopSort,   AnimSomatic,          TopSort,  True,  False, False)
-  "choke"      -> Just ("choke",      TopSort,   AnimSomatic,          TopSort,  False, True,  True)
-  "see"        -> Just ("see",        TopSort,   AnimSomatic,          TopSort,  True,  False, False)
-  "look"       -> Just ("look",       TopSort,   AnimSomatic,          TopSort,  False, True,  False)
-  "watch"      -> Just ("watch",      TopSort,   AnimSomatic,          TopSort,  True,  True,  False)
-  "hear"       -> Just ("hear",       TopSort,   AnimSomatic,          TopSort,  True,  False, False)
+verbEntryMap :: Map Text VerbEntry
+verbEntryMap = Map.fromList
+  [ (veLemma e, e)
+  | e <-
+      -- A. Somatic / Corporal / Posture / Perception Verbs (AnimSomatic: "a directory holds files"!)
+      [ VerbEntry "hold"       TopSort   AnimSomatic          (ValTransitive TopSort)     False
+      , VerbEntry "live"       TopSort   AnimSomatic          ValIntransitive             False
+      , VerbEntry "sit"        TopSort   AnimSomatic          ValIntransitive             False
+      , VerbEntry "reside"     TopSort   AnimSomatic          ValIntransitive             False
+      , VerbEntry "grab"       TopSort   AnimSomatic          (ValTransitive TopSort)     False
+      , VerbEntry "swallow"    TopSort   AnimSomatic          (ValTransitive TopSort)     False
+      , VerbEntry "choke"      TopSort   AnimSomatic          ValIntransitive             True
+      , VerbEntry "see"        TopSort   AnimSomatic          (ValTransitive TopSort)     False
+      , VerbEntry "look"       TopSort   AnimSomatic          ValIntransitive             False
+      , VerbEntry "watch"      TopSort   AnimSomatic          (ValAmbitransitive TopSort) False
+      , VerbEntry "hear"       TopSort   AnimSomatic          (ValTransitive TopSort)     False
 
-  -- B. Sentient / Epistemic / Volitional / Communicative Verbs (AnimSentient!)
-  "know"       -> Just ("know",       TopSort,   AnimSentient,         TopSort,  True,  True,  False)
-  "understand" -> Just ("understand", TopSort,   AnimSentient,         TopSort,  True,  False, False)
-  "believe"    -> Just ("believe",    TopSort,   AnimSentient,         TopSort,  True,  False, False)
-  "think"      -> Just ("think",      TopSort,   AnimSentient,         TopSort,  True,  True,  False)
-  "want"       -> Just ("want",       TopSort,   AnimSentient,         TopSort,  True,  False, False)
-  "expect"     -> Just ("expect",     TopSort,   AnimSentient,         TopSort,  True,  False, False)
-  "need"       -> Just ("need",       TopSort,   AnimSentient,         TopSort,  True,  False, False)
-  "decide"     -> Just ("decide",     TopSort,   AnimSentient,         TopSort,  True,  True,  False)
-  "choose"     -> Just ("choose",     TopSort,   AnimSentient,         TopSort,  True,  False, False)
-  "care"       -> Just ("care",       TopSort,   AnimSentient,         TopSort,  False, True,  False)
-  "prefer"     -> Just ("prefer",     TopSort,   AnimSentient,         TopSort,  True,  False, False)
-  "remember"   -> Just ("remember",   TopSort,   AnimSentient,         TopSort,  True,  False, False)
-  "forget"     -> Just ("forget",     TopSort,   AnimSentient,         TopSort,  True,  False, False)
-  "talk"       -> Just ("talk",       TopSort,   AnimSentient,         TopSort,  False, True,  False)
-  "ask"        -> Just ("ask",        TopSort,   AnimSentient,         TopSort,  True,  True,  False)
-  "tell"       -> Just ("tell",       TopSort,   AnimSentient,         TopSort,  True,  False, False)
-  "enter"      -> Just ("enter",      TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "supply"     -> Just ("supply",     Agent,     AnimSentient,         Data,     True,  False, False)
-  "pass"       -> Just ("pass",       Agent,     AnimTeleoAutomaton,   Data,     True,  True,  False)
+      -- B. Sentient / Epistemic / Volitional / Communicative Verbs (AnimSentient!)
+      , VerbEntry "know"       TopSort   AnimSentient         (ValAmbitransitive TopSort) False
+      , VerbEntry "understand" TopSort   AnimSentient         (ValTransitive TopSort)     False
+      , VerbEntry "believe"    TopSort   AnimSentient         (ValTransitive TopSort)     False
+      , VerbEntry "think"      TopSort   AnimSentient         (ValAmbitransitive TopSort) False
+      , VerbEntry "want"       TopSort   AnimSentient         (ValTransitive TopSort)     False
+      , VerbEntry "expect"     TopSort   AnimSentient         (ValTransitive TopSort)     False
+      , VerbEntry "need"       TopSort   AnimSentient         (ValTransitive TopSort)     False
+      , VerbEntry "decide"     TopSort   AnimSentient         (ValAmbitransitive TopSort) False
+      , VerbEntry "choose"     TopSort   AnimSentient         (ValTransitive TopSort)     False
+      , VerbEntry "care"       TopSort   AnimSentient         ValIntransitive             False
+      , VerbEntry "prefer"     TopSort   AnimSentient         (ValTransitive TopSort)     False
+      , VerbEntry "remember"   TopSort   AnimSentient         (ValTransitive TopSort)     False
+      , VerbEntry "forget"     TopSort   AnimSentient         (ValTransitive TopSort)     False
+      , VerbEntry "talk"       TopSort   AnimSentient         ValIntransitive             False
+      , VerbEntry "ask"        TopSort   AnimSentient         (ValAmbitransitive TopSort) False
+      , VerbEntry "tell"       TopSort   AnimSentient         (ValTransitive TopSort)     False
+      , VerbEntry "enter"      TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "supply"     Agent     AnimSentient         (ValTransitive Data)        False
+      , VerbEntry "pass"       Agent     AnimTeleoAutomaton   (ValAmbitransitive Data)    False
 
-  -- C. Teleo-Automaton Computational / Algorithmic Verbs (AnimTeleoAutomaton!)
-  "route"      -> Just ("route",      Component, AnimTeleoAutomaton,   Data,     True,  False, False)
-  "validate"   -> Just ("validate",   Component, AnimTeleoAutomaton,   Data,     True,  False, False)
-  "parse"      -> Just ("parse",      Component, AnimTeleoAutomaton,   Data,     True,  False, False)
-  "reject"     -> Just ("reject",     Component, AnimTeleoAutomaton,   Data,     True,  True,  True)
-  "receive"    -> Just ("receive",    Component, AnimTeleoAutomaton,   Data,     True,  False, False)
-  "send"       -> Just ("send",       Component, AnimTeleoAutomaton,   Data,     True,  False, False)
-  "dispatch"   -> Just ("dispatch",   Component, AnimTeleoAutomaton,   Data,     True,  False, False)
-  "process"    -> Just ("process",    Component, AnimTeleoAutomaton,   Data,     True,  False, False)
-  "handle"     -> Just ("handle",     Component, AnimTeleoAutomaton,   TopSort,  True,  False, False)
-  "emit"       -> Just ("emit",       Component, AnimTeleoAutomaton,   TopSort,  True,  False, False)
-  "raise"      -> Just ("raise",      Component, AnimTeleoAutomaton,   Fault,    True,  False, True)
-  "throw"      -> Just ("throw",      Component, AnimTeleoAutomaton,   Fault,    True,  False, True)
-  "crash"      -> Just ("crash",      Component, AnimTeleoAutomaton,   TopSort,  False, True,  True)
-  "abort"      -> Just ("abort",      Component, AnimTeleoAutomaton,   Process,  True,  True,  True)
-  "retry"      -> Just ("retry",      Component, AnimTeleoAutomaton,   Data,     True,  True,  False)
-  "read"       -> Just ("read",       Component, AnimTeleoAutomaton,   Data,     True,  False, False)
-  "write"      -> Just ("write",      Component, AnimTeleoAutomaton,   Data,     True,  False, False)
-  "verify"     -> Just ("verify",     Component, AnimTeleoAutomaton,   Data,     True,  False, False)
-  "check"      -> Just ("check",      Component, AnimTeleoAutomaton,   Data,     True,  False, False)
-  "enforce"    -> Just ("enforce",    Component, AnimTeleoAutomaton,   TopSort,  True,  False, False)
-  "serialize"  -> Just ("serialize",  Component, AnimTeleoAutomaton,   Data,     True,  False, False)
-  "decode"     -> Just ("decode",     Component, AnimTeleoAutomaton,   Data,     True,  False, False)
-  "encode"     -> Just ("encode",     Component, AnimTeleoAutomaton,   Data,     True,  False, False)
-  "drop"       -> Just ("drop",       Component, AnimTeleoAutomaton,   Data,     True,  False, False)
-  "flush"      -> Just ("flush",      Component, AnimTeleoAutomaton,   Artifact, True,  True,  False)
-  "allocate"   -> Just ("allocate",   Component, AnimTeleoAutomaton,   Data,     True,  False, False)
-  "resolve"    -> Just ("resolve",    Component, AnimTeleoAutomaton,   TopSort,  True,  False, False)
-  "execute"    -> Just ("execute",    Component, AnimTeleoAutomaton,   Process,  True,  False, False)
-  "transform"  -> Just ("transform",  Component, AnimTeleoAutomaton,   Data,     True,  False, False)
-  "select"     -> Just ("select",     Component, AnimTeleoAutomaton,   TopSort,  True,  False, False)
-  "acquire"    -> Just ("acquire",    Component, AnimTeleoAutomaton,   TopSort,  True,  False, False)
-  "suppress"   -> Just ("suppress",   Component, AnimTeleoAutomaton,   TopSort,  True,  False, False)
-  "discard"    -> Just ("discard",    Component, AnimTeleoAutomaton,   Data,     True,  False, False)
-  "query"      -> Just ("query",      Component, AnimTeleoAutomaton,   TopSort,  True,  False, False)
-  "communicate"-> Just ("communicate",Component, AnimTeleoAutomaton,   TopSort,  False, True,  False)
+      -- C. Teleo-Automaton Computational / Algorithmic Verbs (AnimTeleoAutomaton!)
+      , VerbEntry "route"      Component AnimTeleoAutomaton   (ValTransitive Data)        False
+      , VerbEntry "validate"   Component AnimTeleoAutomaton   (ValTransitive Data)        False
+      , VerbEntry "parse"      Component AnimTeleoAutomaton   (ValTransitive Data)        False
+      , VerbEntry "reject"     Component AnimTeleoAutomaton   (ValAmbitransitive Data)    True
+      , VerbEntry "receive"    Component AnimTeleoAutomaton   (ValTransitive Data)        False
+      , VerbEntry "send"       Component AnimTeleoAutomaton   (ValTransitive Data)        False
+      , VerbEntry "dispatch"   Component AnimTeleoAutomaton   (ValTransitive Data)        False
+      , VerbEntry "process"    Component AnimTeleoAutomaton   (ValTransitive Data)        False
+      , VerbEntry "handle"     Component AnimTeleoAutomaton   (ValTransitive TopSort)     False
+      , VerbEntry "emit"       Component AnimTeleoAutomaton   (ValTransitive TopSort)     False
+      , VerbEntry "raise"      Component AnimTeleoAutomaton   (ValTransitive Fault)       True
+      , VerbEntry "throw"      Component AnimTeleoAutomaton   (ValTransitive Fault)       True
+      , VerbEntry "crash"      Component AnimTeleoAutomaton   ValIntransitive             True
+      , VerbEntry "abort"      Component AnimTeleoAutomaton   (ValAmbitransitive Process) True
+      , VerbEntry "retry"      Component AnimTeleoAutomaton   (ValAmbitransitive Data)    False
+      , VerbEntry "read"       Component AnimTeleoAutomaton   (ValTransitive Data)        False
+      , VerbEntry "write"      Component AnimTeleoAutomaton   (ValTransitive Data)        False
+      , VerbEntry "verify"     Component AnimTeleoAutomaton   (ValTransitive Data)        False
+      , VerbEntry "check"      Component AnimTeleoAutomaton   (ValTransitive Data)        False
+      , VerbEntry "enforce"    Component AnimTeleoAutomaton   (ValTransitive TopSort)     False
+      , VerbEntry "serialize"  Component AnimTeleoAutomaton   (ValTransitive Data)        False
+      , VerbEntry "decode"     Component AnimTeleoAutomaton   (ValTransitive Data)        False
+      , VerbEntry "encode"     Component AnimTeleoAutomaton   (ValTransitive Data)        False
+      , VerbEntry "drop"       Component AnimTeleoAutomaton   (ValTransitive Data)        False
+      , VerbEntry "flush"      Component AnimTeleoAutomaton   (ValAmbitransitive Artifact) False
+      , VerbEntry "allocate"   Component AnimTeleoAutomaton   (ValTransitive Data)        False
+      , VerbEntry "resolve"    Component AnimTeleoAutomaton   (ValTransitive TopSort)     False
+      , VerbEntry "execute"    Component AnimTeleoAutomaton   (ValTransitive Process)     False
+      , VerbEntry "transform"  Component AnimTeleoAutomaton   (ValTransitive Data)        False
+      , VerbEntry "select"     Component AnimTeleoAutomaton   (ValTransitive TopSort)     False
+      , VerbEntry "acquire"    Component AnimTeleoAutomaton   (ValTransitive TopSort)     False
+      , VerbEntry "suppress"   Component AnimTeleoAutomaton   (ValTransitive TopSort)     False
+      , VerbEntry "discard"    Component AnimTeleoAutomaton   (ValTransitive Data)        False
+      , VerbEntry "query"      Component AnimTeleoAutomaton   (ValTransitive TopSort)     False
+      , VerbEntry "communicate" Component AnimTeleoAutomaton  ValIntransitive             False
 
-  -- D. Stative / Constitutive / Representational / Lifecycle Verbs (AnimInanimatePassive!)
-  "contain"    -> Just ("contain",    TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "comprise"   -> Just ("comprise",   TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "include"    -> Just ("include",    TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "cover"      -> Just ("cover",      TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "define"     -> Just ("define",     TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "specify"    -> Just ("specify",    TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "require"    -> Just ("require",    TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "store"      -> Just ("store",      TopSort,   AnimInanimatePassive, Data,     True,  False, False)
-  "index"      -> Just ("index",      TopSort,   AnimInanimatePassive, Data,     True,  False, False)
-  "bind"       -> Just ("bind",       TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "accept"     -> Just ("accept",     Component, AnimInanimatePassive, TopSort,  True,  False, False)
-  "support"    -> Just ("support",    Component, AnimInanimatePassive, TopSort,  True,  False, False)
-  "ensure"     -> Just ("ensure",     TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "guarantee"  -> Just ("guarantee",  TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "provide"    -> Just ("provide",    TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "return"     -> Just ("return",     Component, AnimInanimatePassive, TopSort,  True,  True,  False)
-  "fail"       -> Just ("fail",       TopSort,   AnimInanimatePassive, TopSort,  False, True,  True)
-  "use"        -> Just ("use",        TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "run"        -> Just ("run",        TopSort,   AnimInanimatePassive, TopSort,  True,  True,  False)
-  "rerun"      -> Just ("rerun",      TopSort,   AnimInanimatePassive, TopSort,  True,  True,  False)
-  "launch"     -> Just ("launch",     TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "install"    -> Just ("install",    TopSort,   AnimInanimatePassive, TopSort,  True,  True,  False)
-  "uninstall"  -> Just ("uninstall",  TopSort,   AnimInanimatePassive, TopSort,  True,  True,  False)
-  "build"      -> Just ("build",      TopSort,   AnimInanimatePassive, TopSort,  True,  True,  False)
-  "start"      -> Just ("start",      TopSort,   AnimInanimatePassive, TopSort,  True,  True,  False)
-  "stop"       -> Just ("stop",       TopSort,   AnimInanimatePassive, TopSort,  True,  True,  False)
-  "remove"     -> Just ("remove",     TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "delete"     -> Just ("delete",     TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "refresh"    -> Just ("refresh",    TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "restore"    -> Just ("restore",    TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "manage"     -> Just ("manage",     TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "attach"     -> Just ("attach",     TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "enable"     -> Just ("enable",     TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "disable"    -> Just ("disable",    TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "configure"  -> Just ("configure",  TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  "update"     -> Just ("update",     TopSort,   AnimInanimatePassive, TopSort,  True,  True,  False)
-  "shadow"     -> Just ("shadow",     TopSort,   AnimInanimatePassive, TopSort,  True,  False, False)
-  _            -> Nothing
+      -- D. Stative / Constitutive / Representational / Lifecycle Verbs (AnimInanimatePassive!)
+      , VerbEntry "contain"    TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "comprise"   TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "include"    TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "cover"      TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "define"     TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "specify"    TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "require"    TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "store"      TopSort   AnimInanimatePassive (ValTransitive Data)        False
+      , VerbEntry "index"      TopSort   AnimInanimatePassive (ValTransitive Data)        False
+      , VerbEntry "bind"       TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "accept"     Component AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "support"    Component AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "ensure"     TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "guarantee"  TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "provide"    TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "return"     Component AnimInanimatePassive (ValAmbitransitive TopSort) False
+      , VerbEntry "fail"       TopSort   AnimInanimatePassive ValIntransitive             True
+      , VerbEntry "use"        TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "run"        TopSort   AnimInanimatePassive (ValAmbitransitive TopSort) False
+      , VerbEntry "rerun"      TopSort   AnimInanimatePassive (ValAmbitransitive TopSort) False
+      , VerbEntry "launch"     TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "install"    TopSort   AnimInanimatePassive (ValAmbitransitive TopSort) False
+      , VerbEntry "uninstall"  TopSort   AnimInanimatePassive (ValAmbitransitive TopSort) False
+      , VerbEntry "build"      TopSort   AnimInanimatePassive (ValAmbitransitive TopSort) False
+      , VerbEntry "start"      TopSort   AnimInanimatePassive (ValAmbitransitive TopSort) False
+      , VerbEntry "stop"       TopSort   AnimInanimatePassive (ValAmbitransitive TopSort) False
+      , VerbEntry "remove"     TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "delete"     TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "refresh"    TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "restore"    TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "manage"     TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "attach"     TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "enable"     TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "disable"    TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "configure"  TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      , VerbEntry "update"     TopSort   AnimInanimatePassive (ValAmbitransitive TopSort) False
+      , VerbEntry "shadow"     TopSort   AnimInanimatePassive (ValTransitive TopSort)     False
+      ]
+  ]
+
+lookupVerbEntry :: Text -> Maybe VerbEntry
+lookupVerbEntry w = Map.lookup w verbEntryMap
 
 -- | Open-class nominal / identifier / metaphor / morphological fallback.
 openClassSupertagsWith :: LexiconPolicy -> SymbolTable -> Text -> Text -> Bool -> Span -> [Deriv]
 openClassSupertagsWith lexPol symTbl surf low isFoc sp =
-  let sing = singularizeNoun low
+  let sing          = singularizeNoun low
       (status, nSort) = classifyNominalWith lexPol symTbl surf low sing
       isPrecondNoun = sing `elem` ["invalid", "null", "missing"]
-      canBeBareNP =
-        isPluralOrMass surf low sing status
-      focTag = ["[F]" | isFoc]
-      nom = NomSem sing surf status nSort focTag [] isPrecondNoun canBeBareNP False
-      ent = EntityRef sing surf status nSort RoleSubj focTag sp
+      canBeBareNP   = isPluralOrMass surf low sing status
+      focMark       = if isFoc then RoothFocused else Unfocused
+      nom = NomSem
+        { nsHeadLemma = sing
+        , nsSurface   = surf
+        , nsStatus    = status
+        , nsSort      = nSort
+        , nsMods      = []
+        , nsFocus     = focMark
+        , nsAttaches  = []
+        , nsPrecond   = isPrecondNoun
+        , nsBareNP    = canBeBareNP
+        , nsIsCode    = False
+        }
+      ent = EntityRef
+        { entHeadLemma = sing
+        , entSurface   = surf
+        , entStatus    = status
+        , entSort      = nSort
+        , entRole      = RoleSubj
+        , entMods      = []
+        , entFocus     = focMark
+        , entSpan      = sp
+        }
       -- Bare plural / mass / proper-identifier NP reading alongside N bar
       nomDerivs =
         Deriv (CatN nSort) (SemNom nom) RLex sp surf emptyBag
@@ -825,7 +1273,16 @@ openClassSupertagsWith lexPol symTbl surf low isFoc sp =
       gerundDerivs
         | "ing" `T.isSuffixOf` low && T.length low > 5 =
             let gStem = lemmatizeVerb low
-                gEnt  = EntityRef gStem surf (StdPrimitive gStem) Process RoleObj [] sp
+                gEnt = EntityRef
+                  { entHeadLemma = gStem
+                  , entSurface   = surf
+                  , entStatus    = StdPrimitive gStem
+                  , entSort      = Process
+                  , entRole      = RoleObj
+                  , entMods      = []
+                  , entFocus     = focMark
+                  , entSpan      = sp
+                  }
             in [ Deriv (Slash Fwd (plainSlash TopSort) (CatNP Process) (CatNP TopSort))
                        (SemGerund gStem)
                        RLex sp surf emptyBag
@@ -860,7 +1317,7 @@ classifyInlineCode symTbl surf low sp
   | isEnvOrScreamingConst surf =
       (StdPrimitive surf, Config, emptyBag)
   | isNonIdentifierCodeLiteral surf low =
-      let srt = maybe Data id (lookupStdPrimitive low)
+      let srt = fromMaybe Data (lookupStdPrimitive low)
       in (StdPrimitive surf, srt, emptyBag)
   | otherwise =
       (AutonymousCode surf, inferIdentifierSort surf, emptyBag)
@@ -899,20 +1356,28 @@ classifyInlineCode symTbl surf low sp
       || (T.any (== '/') s && not ("/v" `T.isPrefixOf` s || "/api/" `T.isPrefixOf` s || "/health" `T.isPrefixOf` s))
       || T.any (== '\\') s
       || l `elem` ["true", "false", "null", "none", "ok", "mit", "utf8", "ascii", "stdin", "stdout", "stderr"]
-      || case lookupStdPrimitive l of Just _ -> True; Nothing -> False
+      || case lookupStdPrimitive l of
+           Just {} -> True
+           Nothing -> False
 
-    hasFileExtension s =
-      case T.splitOn "." s of
-        (_ : ext : _) | not (T.any (== ':') s) ->
-          T.toCaseFold ext `elem`
-            [ "rs", "hs", "py", "ts", "tsx", "js", "jsx", "go", "zig", "c", "h", "cpp"
-            , "toml", "yaml", "yml", "json", "md", "txt", "sh", "ps1", "bat", "lock"
-            , "html", "css", "svg", "png", "exe", "app", "db", "sql", "cabal", "nix"
-            ]
-        _ -> False
+    knownFileExtensions :: Set Text
+    knownFileExtensions = Set.fromList
+      [ "rs", "hs", "py", "ts", "tsx", "js", "jsx", "go", "zig", "c", "h", "cpp"
+      , "toml", "yaml", "yml", "json", "md", "txt", "sh", "ps1", "bat", "lock"
+      , "html", "css", "svg", "png", "exe", "app", "db", "sql", "cabal", "nix"
+      ]
+
+    hasFileExtension s
+      | T.any (== ':') s = False
+      | otherwise = case reverse (T.splitOn "." s) of
+          [] -> False
+          ext : restSegs -> case listToMaybe restSegs of
+            Nothing   -> False
+            Just stem ->
+              not (T.null stem) && Set.member (T.toCaseFold ext) knownFileExtensions
 
 classifyNominalWith :: LexiconPolicy -> SymbolTable -> Text -> Text -> Text -> (RefStatus, OntoSort)
-classifyNominalWith LexiconPolicy {..} symTbl surf low sing
+classifyNominalWith LexiconPolicy { lpAllowMetaphors, lpDenyTerms } symTbl surf low sing
   -- 1. Exact identifier match in exogenous \Gamma_{ext}
   | Just entry <- lookupExactSymbol surf symTbl =
       (Grounded (symId entry), symSort entry)
@@ -920,75 +1385,113 @@ classifyNominalWith LexiconPolicy {..} symTbl surf low sing
       (Grounded (symId entry), symSort entry)
   -- 2. Explicit lexical denylist term (`[lexicon] deny_terms`)
   | Set.member sing lpDenyTerms || Set.member low lpDenyTerms =
-      (UnboundMetaphor sing, inferMetaphorSort sing)
+      (UnboundMetaphor sing, metaphorSort sing)
   -- 3. Architectural Metaphor Blacklist (Unbound unless in \Gamma_{ext} or allowlisted!)
   | sing `elem` architecturalMetaphors && not (Set.member sing lpAllowMetaphors) =
-      (UnboundMetaphor sing, inferMetaphorSort sing)
+      (UnboundMetaphor sing, metaphorSort sing)
   | sing `elem` architecturalMetaphors && Set.member sing lpAllowMetaphors =
-      (StdPrimitive sing, inferMetaphorSort sing)
+      (StdPrimitive sing, metaphorSort sing)
   -- 4. Unambiguous single-entry head-noun resolution in \Gamma_{ext}
   --    (e.g. "router" -> `HttpRouter` iff `HttpRouter` is the UNIQUE *Router in \Gamma_{ext}!)
-  | [uniqueEntry] <- lookupByHeadNoun sing symTbl =
-      (Grounded (symId uniqueEntry), symSort uniqueEntry)
-  -- 5. Standard CS Primitives & Ontological Nouns
-  | Just primSort <- lookupStdPrimitive sing =
-      (StdPrimitive sing, primSort)
-  -- 6. Unknown open-class noun: receives passive Artifact sort (NOT Component,
-  --    preventing unearned Component ~> Agent telic coercion & witness forging!)
-  | otherwise =
-      (OpenTerm sing, Artifact)
+  | otherwise = case lookupByHeadNoun sing symTbl of
+      [] -> fallbackNominal
+      (uniqueEntry : moreEntries) -> case moreEntries of
+        []               -> (Grounded (symId uniqueEntry), symSort uniqueEntry)
+        (_second : _rest) -> fallbackNominal
+  where
+    fallbackNominal =
+      -- 5. Standard CS Primitives & Ontological Nouns
+      case lookupStdPrimitive sing of
+        Just primSort -> (StdPrimitive sing, primSort)
+        -- 6. Unknown open-class noun: receives passive Artifact sort (NOT Component,
+        --    preventing unearned Component ~> Agent telic coercion & witness forging!)
+        Nothing -> (OpenTerm sing, Artifact)
 
 architecturalMetaphors :: [Text]
-architecturalMetaphors =
-  [ "gateway", "boundary", "layer", "orchestrator", "engine", "fabric"
-  , "mesh", "pipeline", "bridge", "facade", "hub", "bus", "pillar"
-  , "ecosystem", "landscape", "paradigm", "synergy", "backbone", "portal"
-  , "sentinel", "conductor", "nexus", "scaffold", "substratum", "machinery"
+architecturalMetaphors = allArchitecturalMetaphors
+
+stdPrimitiveMap :: Map Text OntoSort
+stdPrimitiveMap = Map.fromList $
+  [ (w, Data)
+  | w <-
+      [ "request", "response", "payload", "body", "header", "token", "name"
+      , "key", "value", "string", "byte", "integer", "int", "field", "argument"
+      , "input", "output", "parameter", "record", "message", "packet", "schema"
+      , "query", "path", "rule", "struct", "variable", "pointer", "contract"
+      , "letter", "code", "tuple", "signature", "clause", "sentence", "document"
+      , "section", "heading", "metaphor", "anaphor", "modifier", "predicate"
+      , "symbol", "identifier", "diagnostic", "directive", "pragma", "rationale"
+      , "witness", "matrix", "transition", "citation"
+      ]
+  ]
+  <>
+  [ (w, Protocol)
+  | w <- ["json", "xml", "yaml", "toml", "http", "https", "tcp", "udp", "grpc", "utf-8", "tls", "sql"]
+  ]
+  <>
+  [ (w, Container)
+  | w <-
+      [ "buffer", "queue", "cache", "table", "map", "list", "array", "bucket"
+      , "store", "pool", "file", "database", "directory", "folder", "archive"
+      , "repository", "repo"
+      ]
+  ]
+  <>
+  [ (w, Fault)
+  | w <- ["error", "exception", "failure", "fault", "panic", "timeout-error", "rejection"]
+  ]
+  <>
+  [ (w, Metric)
+  | w <- ["latency", "throughput", "timeout", "memory", "bound", "limit", "rate", "metric", "duration", "overhead"]
+  ]
+  <>
+  [ (w, Component)
+  | w <-
+      [ "endpoint", "route", "handler", "router", "server", "client", "service"
+      , "parser", "validator", "checker", "module", "component", "worker", "thread"
+      , "task", "mutex", "lock", "semaphore", "guard", "binary", "script", "plugin"
+      , "package", "app", "tool", "wrapper", "installer", "interface", "timer"
+      , "runtime", "daemon", "agent", "type-checker", "linter", "analyzer"
+      , "harvester", "unwrapper"
+      ]
+  ]
+  <>
+  [ (w, Agent)
+  | w <- ["caller", "user", "operator", "author", "consumer", "producer"]
+  ]
+  <>
+  [ (w, Config)
+  | w <- ["config", "configuration", "option", "setting", "flag", "policy"]
+  ]
+  <>
+  [ (w, Process)
+  | w <-
+      [ "operation", "execution", "request-cycle", "call", "retry", "lookup"
+      , "validation", "serialization", "evaluation", "initialization", "loading"
+      , "process"
+      ]
   ]
 
-inferMetaphorSort :: Text -> OntoSort
-inferMetaphorSort = \case
-  "gateway"      -> Endpoint
-  "boundary"     -> Endpoint
-  "bridge"       -> Channel
-  "bus"          -> Channel
-  "fabric"       -> Channel
-  "mesh"         -> Channel
-  "orchestrator" -> Component
-  "engine"       -> Component
-  "pipeline"     -> Process
-  "layer"        -> Component
-  _              -> Component
-
 lookupStdPrimitive :: Text -> Maybe OntoSort
-lookupStdPrimitive = \case
-  w | w `elem` ["request", "response", "payload", "body", "header", "token", "name", "key", "value", "string", "byte", "integer", "int", "field", "argument", "input", "output", "parameter", "record", "message", "packet", "schema", "query", "path", "rule", "struct", "variable", "pointer", "contract", "letter", "code", "tuple", "signature", "clause", "sentence", "document", "section", "heading", "metaphor", "anaphor", "modifier", "predicate", "symbol", "identifier", "diagnostic", "directive", "pragma", "rationale", "witness", "matrix", "transition", "citation"] ->
-      Just Data
-  w | w `elem` ["json", "xml", "yaml", "toml", "http", "https", "tcp", "udp", "grpc", "utf-8", "tls", "sql"] ->
-      Just Protocol
-  w | w `elem` ["buffer", "queue", "cache", "table", "map", "list", "array", "bucket", "store", "pool", "file", "database", "directory", "folder", "archive", "repository", "repo"] ->
-      Just Container
-  w | w `elem` ["error", "exception", "failure", "fault", "panic", "timeout-error", "rejection"] ->
-      Just Fault
-  w | w `elem` ["latency", "throughput", "timeout", "memory", "bound", "limit", "rate", "metric", "duration", "overhead"] ->
-      Just Metric
-  w | w `elem` ["endpoint", "route", "handler", "router", "server", "client", "service", "parser", "validator", "checker", "module", "component", "worker", "thread", "task", "mutex", "lock", "semaphore", "guard", "binary", "script", "plugin", "package", "app", "tool", "wrapper", "installer", "interface", "timer", "runtime", "daemon", "agent", "type-checker", "linter", "analyzer", "harvester", "unwrapper"] ->
-      Just Component
-  w | w `elem` ["caller", "user", "operator", "author", "consumer", "producer"] ->
-      Just Agent
-  w | w `elem` ["config", "configuration", "option", "setting", "flag", "policy"] ->
-      Just Config
-  w | w `elem` ["operation", "execution", "request-cycle", "call", "retry", "lookup", "validation", "serialization", "evaluation", "initialization", "loading", "process"] ->
-      Just Process
-  _ -> Nothing
+lookupStdPrimitive w = Map.lookup w stdPrimitiveMap
 
 isPluralOrMass :: Text -> Text -> Text -> RefStatus -> Bool
 isPluralOrMass surf low sing status =
-  case status of
-    Grounded _      -> True
-    StdPrimitive p  -> p `elem` ["json", "xml", "yaml", "toml", "http", "tcp", "grpc", "memory", "latency", "throughput", "input", "output", "error", "data"]
-                       || low /= sing
-    _               -> low /= sing || (case T.uncons surf of Just (c, _) -> isUpper c; Nothing -> False)
+  let pluralOrProper =
+        low /= sing
+        || case T.uncons surf of
+             Just pair -> isUpper (fst pair)
+             Nothing   -> False
+  in case status of
+       Grounded {}        -> True
+       BoundAlias {}      -> True
+       StdPrimitive p     ->
+         p `elem` ["json", "xml", "yaml", "toml", "http", "tcp", "grpc", "memory", "latency", "throughput", "input", "output", "error", "data"]
+         || low /= sing
+       UnboundMetaphor {} -> pluralOrProper
+       AutonymousCode {}  -> pluralOrProper
+       Deictic {}         -> pluralOrProper
+       OpenTerm {}        -> pluralOrProper
 
 lemmatizeVerb :: Text -> Text
 lemmatizeVerb w

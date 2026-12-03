@@ -1,5 +1,6 @@
 {-# LANGUAGE FunctionalDependencies #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE NamedFieldPuns #-}
 
 -- | Tagless-final CommonMark + GFM frontend (built on John MacFarlane's
 -- `commonmark` and `commonmark-extensions`).
@@ -17,11 +18,24 @@
 --     (quotative/attributed speech), `> [!NOTE]` alerts, and
 --     `<!-- strict-disable* -->` inline suppression pragmas.
 module Strict.Markdown.CommonMark
-  ( PieceKind (..)
+  ( MarkdownParseError (..)
+  , renderMarkdownParseError
+  , HeadingLevel (..)
+  , headingLevelToInt
+  , parseHeadingLevel
+  , SectionHeader (..)
+  , PieceKind (..)
+  , RangeLatch (..)
   , InlinePiece (..)
+  , ProsePieceKind (..)
+  , ProsePiece (..)
   , SegmentKind (..)
   , ProseSegment (..)
   , ParsedSection (..)
+  , psecLevel
+  , psecTitle
+  , psecTitleSpan
+  , SectionGroupState (..)
   , DirectiveScope (..)
   , SuppressionDirective (..)
   , ParsedMarkdown (..)
@@ -61,10 +75,65 @@ import Commonmark.Extensions
   )
 import Data.Array (Array, bounds, listArray, (!))
 import Data.Functor.Identity (runIdentity)
+import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.List.NonEmpty as NE
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Strict.Types.Span
+
+-- | Errors raised when CommonMark parsing fails.
+data MarkdownParseError
+  = CommonMarkSyntaxError !FilePath !Text
+  deriving stock (Eq, Show)
+
+-- | Render a 'MarkdownParseError' into human-readable diagnostic text.
+renderMarkdownParseError :: MarkdownParseError -> Text
+renderMarkdownParseError = \case
+  CommonMarkSyntaxError fp msg ->
+    "CommonMark syntax error in \"" <> T.pack fp <> "\": " <> msg
+
+-- | Valid CommonMark heading levels (ATX `#`..`######` and Setext `=`/`-`).
+data HeadingLevel
+  = H1
+  | H2
+  | H3
+  | H4
+  | H5
+  | H6
+  deriving stock (Eq, Ord, Enum, Bounded, Show)
+
+-- | Convert a 'HeadingLevel' to its 1-indexed integer level (@1..6@).
+headingLevelToInt :: HeadingLevel -> Int
+headingLevelToInt = \case
+  H1 -> 1
+  H2 -> 2
+  H3 -> 3
+  H4 -> 4
+  H5 -> 5
+  H6 -> 6
+
+headingLevelMap :: Map Int HeadingLevel
+headingLevelMap =
+  Map.fromList [(headingLevelToInt h, h) | h <- [minBound .. maxBound]]
+
+-- | Parse an integer into a bounded 'HeadingLevel' (@1..6@).
+parseHeadingLevel :: Int -> Maybe HeadingLevel
+parseHeadingLevel lvl = Map.lookup lvl headingLevelMap
+
+clampHeadingLevel :: Int -> HeadingLevel
+clampHeadingLevel lvl = case parseHeadingLevel lvl of
+  Just h  -> h
+  Nothing -> if lvl < 1 then H1 else H6
+
+-- | Algebraic section header distinguishing the synthetic document preamble
+-- from explicit ATX/Setext headings.
+data SectionHeader
+  = PreambleHeader
+  | HeadingHeader !HeadingLevel !Text !Span
+  deriving stock (Eq, Show)
 
 -- | Semantic provenance of an inline span emitted by the CommonMark parser.
 data PieceKind
@@ -75,11 +144,40 @@ data PieceKind
   | PieceDirective -- ^ HTML inline suppression comment (`<!-- strict-... -->`)
   deriving stock (Eq, Ord, Show)
 
+-- | Write-once innermost 'SourceRange' latch ensuring outer wrapper nodes
+-- never overwrite token-level leaf coordinates.
+data RangeLatch
+  = RangeUnlatched
+  | RangeLatched !SourceRange
+  deriving stock (Eq, Show)
+
+latchRange :: SourceRange -> RangeLatch -> RangeLatch
+latchRange sr = \case
+  RangeUnlatched  -> RangeLatched sr
+  RangeLatched r0 -> RangeLatched r0
+
 data InlinePiece = InlinePiece
   { ipKind    :: !PieceKind
   , ipText    :: !Text
   , ipFocused :: !Bool -- ^ Inside *emph* or **strong** (Roothian focus F-marking)
-  , ipRange   :: !(Maybe SourceRange)
+  , ipRange   :: !RangeLatch
+  }
+  deriving stock (Eq, Show)
+
+-- | Semantic provenance of retained prose pieces inside a 'ProseSegment'
+-- (making non-prose 'PieceSpace' and 'PieceDirective' unrepresentable).
+data ProsePieceKind
+  = ProseText
+  | ProseCode
+  | ProseMath
+  deriving stock (Eq, Ord, Show)
+
+-- | Resolved inline prose token span ready for morphosyntactic supertagging.
+data ProsePiece = ProsePiece
+  { ppSpan    :: !Span
+  , ppKind    :: !ProsePieceKind
+  , ppFocused :: !Bool
+  , ppText    :: !Text
   }
   deriving stock (Eq, Show)
 
@@ -99,19 +197,19 @@ instance Monoid CMInlines where
 instance Rangeable CMInlines where
   ranged sr (CMInlines ps) =
     CMInlines
-      [ p { ipRange = Just (maybe sr id (ipRange p)) }
+      [ p { ipRange = latchRange sr (ipRange p) }
       | p <- ps
       ]
 
 instance HasAttributes CMInlines where
-  addAttributes _attrs = id
+  addAttributes (_attrs :: Attributes) = id
 
 instance IsInline CMInlines where
-  lineBreak = CMInlines [InlinePiece PieceSpace "\n" False Nothing]
-  softBreak = CMInlines [InlinePiece PieceSpace " " False Nothing]
-  str t     = CMInlines [InlinePiece PieceText t False Nothing]
-  entity t  = CMInlines [InlinePiece PieceText t False Nothing]
-  escapedChar c = CMInlines [InlinePiece PieceText (T.singleton c) False Nothing]
+  lineBreak = CMInlines [InlinePiece PieceSpace "\n" False RangeUnlatched]
+  softBreak = CMInlines [InlinePiece PieceSpace " " False RangeUnlatched]
+  str t     = CMInlines [InlinePiece PieceText t False RangeUnlatched]
+  entity t  = CMInlines [InlinePiece PieceText t False RangeUnlatched]
+  escapedChar c = CMInlines [InlinePiece PieceText (T.singleton c) False RangeUnlatched]
 
   -- Rooth (1992) prosodic/typographic focus F-marking (*emph* / **strong**)
   emph (CMInlines ps)   = CMInlines [ p { ipFocused = True } | p <- ps ]
@@ -127,19 +225,19 @@ instance IsInline CMInlines where
   rawInline (Format fmt) raw
     | T.toCaseFold fmt == "html"
     , "strict-" `T.isInfixOf` T.toCaseFold raw =
-        CMInlines [InlinePiece PieceDirective raw False Nothing]
+        CMInlines [InlinePiece PieceDirective raw False RangeUnlatched]
     | otherwise = mempty
 
   -- Preserve inline code literals with exact spans
-  code t = CMInlines [InlinePiece PieceCode t False Nothing]
+  code t = CMInlines [InlinePiece PieceCode t False RangeUnlatched]
 
 instance HasStrikethrough CMInlines where
   -- Elide struck-through (`~~retracted~~`) spans from linting
-  strikethrough _ = mempty
+  strikethrough _inlines = mempty
 
 instance HasMath CMInlines where
-  inlineMath t  = CMInlines [InlinePiece PieceMath t False Nothing]
-  displayMath t = CMInlines [InlinePiece PieceMath t False Nothing]
+  inlineMath t  = CMInlines [InlinePiece PieceMath t False RangeUnlatched]
+  displayMath t = CMInlines [InlinePiece PieceMath t False RangeUnlatched]
 
 -- | Discourse attentional segment classification (Grosz & Sidner 1986).
 data SegmentKind
@@ -151,9 +249,9 @@ data SegmentKind
   deriving stock (Eq, Show)
 
 data BlockItem
-  = BlkHeading !Int !CMInlines !(Maybe SourceRange)
-  | BlkSegment !SegmentKind !CMInlines !(Maybe SourceRange)
-  | BlkDirective !Text !(Maybe SourceRange)
+  = BlkHeading !HeadingLevel !CMInlines !RangeLatch
+  | BlkSegment !SegmentKind !CMInlines !RangeLatch
+  | BlkDirective !Text !RangeLatch
   deriving stock (Eq, Show)
 
 -- | Tagless-final block carrier paired bijectively with 'CMInlines'.
@@ -171,90 +269,124 @@ instance Rangeable CMBlocks where
     CMBlocks (map (latchBlockRange sr) bs)
     where
       latchBlockRange s = \case
-        BlkHeading lvl il Nothing -> BlkHeading lvl il (Just s)
-        BlkSegment k il Nothing   -> BlkSegment k il (Just s)
-        BlkDirective t Nothing    -> BlkDirective t (Just s)
-        other                     -> other
+        BlkHeading lvl il rng -> BlkHeading lvl il (latchRange s rng)
+        BlkSegment k il rng   -> BlkSegment k il (latchRange s rng)
+        BlkDirective t rng    -> BlkDirective t (latchRange s rng)
 
 instance HasAttributes CMBlocks where
-  addAttributes (_ :: Attributes) = id
+  addAttributes (_attrs :: Attributes) = id
+
+mkParagraphBlock :: CMInlines -> CMBlocks
+mkParagraphBlock il
+  | isBlankInlines il =
+      CMBlocks (mapMaybe extractDirective (unCMInlines il))
+  | otherwise =
+      CMBlocks [BlkSegment SegParagraph il RangeUnlatched]
+  where
+    extractDirective InlinePiece { ipKind, ipText, ipRange } = case ipKind of
+      PieceDirective -> Just (BlkDirective ipText ipRange)
+      PieceText      -> Nothing
+      PieceSpace     -> Nothing
+      PieceCode      -> Nothing
+      PieceMath      -> Nothing
+
+toListSegment :: BlockItem -> BlockItem
+toListSegment = \case
+  BlkHeading lvl il rng -> BlkHeading lvl il rng
+  BlkDirective txt rng  -> BlkDirective txt rng
+  BlkSegment segKind il rng ->
+    let newKind = case segKind of
+          SegParagraph   -> SegListItem
+          SegListItem    -> SegListItem
+          SegBlockQuote  -> SegBlockQuote
+          SegAlert aType -> SegAlert aType
+          SegTableCell   -> SegTableCell
+    in BlkSegment newKind il rng
 
 instance IsBlock CMInlines CMBlocks where
-  paragraph il
-    | isBlankInlines il =
-        let dirPieces = [BlkDirective (ipText p) (ipRange p) | p <- unCMInlines il, ipKind p == PieceDirective]
-        in CMBlocks dirPieces
-    | otherwise = CMBlocks [BlkSegment SegParagraph il Nothing]
-  plain il
-    | isBlankInlines il =
-        let dirPieces = [BlkDirective (ipText p) (ipRange p) | p <- unCMInlines il, ipKind p == PieceDirective]
-        in CMBlocks dirPieces
-    | otherwise = CMBlocks [BlkSegment SegParagraph il Nothing]
+  paragraph     = mkParagraphBlock
+  plain         = mkParagraphBlock
   thematicBreak = mempty
 
-  -- Mark plain `> quote` blocks as quotative/attributed speech
+  -- Mark plain `> quote` blocks as quotative/attributed speech while preserving nested alerts
   blockQuote (CMBlocks bs) =
-    CMBlocks [ markQuoted b | b <- bs ]
+    CMBlocks (map markQuoted bs)
     where
       markQuoted = \case
-        BlkSegment _ il r -> BlkSegment SegBlockQuote il r
-        other             -> other
+        BlkHeading lvl il rng -> BlkHeading lvl il rng
+        BlkDirective txt rng  -> BlkDirective txt rng
+        BlkSegment segKind il rng ->
+          let newKind = case segKind of
+                SegParagraph        -> SegBlockQuote
+                SegListItem         -> SegBlockQuote
+                SegTableCell        -> SegBlockQuote
+                SegBlockQuote       -> SegBlockQuote
+                SegAlert innerAlert -> SegAlert innerAlert
+          in BlkSegment newKind il rng
 
   -- Fenced and indented code blocks are skipped for prose linting (and directives inside them are ignored)
   codeBlock _info _txt = mempty
 
-  heading lvl il = CMBlocks [BlkHeading lvl il Nothing]
+  heading lvl il = CMBlocks [BlkHeading (clampHeadingLevel lvl) il RangeUnlatched]
   rawBlock (Format fmt) txt
     | T.toCaseFold fmt == "html"
     , "strict-" `T.isInfixOf` T.toCaseFold txt =
-        CMBlocks [BlkDirective txt Nothing]
+        CMBlocks [BlkDirective txt RangeUnlatched]
     | otherwise = mempty
   referenceLinkDefinition _lbl _destTitle = mempty
 
-  list (_ :: ListType) (_ :: ListSpacing) items =
+  list (_lt :: ListType) (_sp :: ListSpacing) items =
     CMBlocks
       [ toListSegment b
       | CMBlocks itemBlocks <- items
       , b <- itemBlocks
       ]
-    where
-      toListSegment = \case
-        BlkSegment SegParagraph il r -> BlkSegment SegListItem il r
-        other                        -> other
 
 instance HasAlerts CMInlines CMBlocks where
-  -- GitHub-flavored admonitions (`> [!NOTE]`, `> [!WARNING]`) are authorial prose!
+  -- GitHub-flavored admonitions (`> [!NOTE]`, `> [!WARNING]`) are authorial prose,
+  -- while nested `> quote` blocks and inner alerts retain their own kinds.
   alert aType (CMBlocks bs) =
-    CMBlocks
-      [ case b of
-          BlkSegment _ il r -> BlkSegment (SegAlert aType) il r
-          other             -> other
-      | b <- bs
-      ]
+    CMBlocks (map markAlert bs)
+    where
+      markAlert = \case
+        BlkHeading lvl il rng -> BlkHeading lvl il rng
+        BlkDirective txt rng  -> BlkDirective txt rng
+        BlkSegment segKind il rng ->
+          let newKind = case segKind of
+                SegParagraph        -> SegAlert aType
+                SegListItem         -> SegAlert aType
+                SegTableCell        -> SegAlert aType
+                SegBlockQuote       -> SegBlockQuote
+                SegAlert innerAlert -> SegAlert innerAlert
+          in BlkSegment newKind il rng
 
 instance HasTaskList CMInlines CMBlocks where
-  taskList _lt _sp checkedItems =
+  taskList (_lt :: ListType) (_sp :: ListSpacing) checkedItems =
     CMBlocks
-      [ case b of
-          BlkSegment SegParagraph il r -> BlkSegment SegListItem il r
-          other                        -> other
-      | (_checked, CMBlocks bs) <- checkedItems
+      [ toListSegment b
+      | CMBlocks bs <- map snd checkedItems
       , b <- bs
       ]
 
 instance HasPipeTable CMInlines CMBlocks where
   -- Extract body cells as independent attentional segments while skipping header labels
-  pipeTable (_ :: [ColAlignment]) _headerCells bodyRows =
+  pipeTable (_aligns :: [ColAlignment]) _headerCells bodyRows =
     CMBlocks
-      [ BlkSegment SegTableCell cellIl Nothing
+      [ BlkSegment SegTableCell cellIl RangeUnlatched
       | row <- bodyRows
       , cellIl <- row
       , not (isBlankInlines cellIl)
       ]
 
 isBlankInlines :: CMInlines -> Bool
-isBlankInlines (CMInlines ps) =
-  all (\p -> ipKind p `elem` [PieceSpace, PieceDirective] || T.null (T.strip (ipText p))) ps
+isBlankInlines (CMInlines ps) = all isBlankPiece ps
+  where
+    isBlankPiece InlinePiece { ipKind, ipText } = case ipKind of
+      PieceSpace     -> True
+      PieceDirective -> True
+      PieceText      -> T.null (T.strip ipText)
+      PieceCode      -> T.null (T.strip ipText)
+      PieceMath      -> T.null (T.strip ipText)
 
 -- | Scope of an inline Markdown HTML suppression directive (`<!-- strict-... -->`).
 data DirectiveScope
@@ -278,17 +410,35 @@ data SuppressionDirective = SuppressionDirective
 data ProseSegment = ProseSegment
   { psegKind   :: !SegmentKind
   , psegSpan   :: !Span
-  , psegPieces :: ![(Span, PieceKind, Bool, Text)] -- ^ (Span, Kind, Focused?, Text)
+  , psegPieces :: ![ProsePiece]
   }
   deriving stock (Eq, Show)
 
+-- | Parsed heading-delimited section or document preamble.
 data ParsedSection = ParsedSection
-  { psecLevel     :: !Int -- ^ 1..6 for ATX/Setext headings; 0 for document preamble
-  , psecTitle     :: !Text
-  , psecTitleSpan :: !Span
-  , psecSegments  :: ![ProseSegment]
+  { psecFile     :: !FilePath
+  , psecHeader   :: !SectionHeader
+  , psecSegments :: ![ProseSegment]
   }
   deriving stock (Eq, Show)
+
+-- | Section heading level (@1..6@ for headings; @0@ for preamble).
+psecLevel :: ParsedSection -> Int
+psecLevel ParsedSection { psecHeader } = case psecHeader of
+  PreambleHeader               -> 0
+  HeadingHeader lvl _title _sp -> headingLevelToInt lvl
+
+-- | Section heading title (or @\"(Preamble)\"@ for document preamble).
+psecTitle :: ParsedSection -> Text
+psecTitle ParsedSection { psecHeader } = case psecHeader of
+  PreambleHeader               -> "(Preamble)"
+  HeadingHeader _lvl title _sp -> title
+
+-- | Source span of the section heading (or 'dummySpan' for preamble).
+psecTitleSpan :: ParsedSection -> Span
+psecTitleSpan ParsedSection { psecFile, psecHeader } = case psecHeader of
+  PreambleHeader               -> dummySpan psecFile
+  HeadingHeader _lvl _title sp -> sp
 
 data ParsedMarkdown = ParsedMarkdown
   { pmSections   :: ![ParsedSection]
@@ -297,10 +447,18 @@ data ParsedMarkdown = ParsedMarkdown
   }
   deriving stock (Eq, Show)
 
+-- | Explicit state machine for partitioning linear CommonMark blocks into
+-- heading-delimited 'ParsedSection's (segment lists accumulate in reverse order
+-- before flushing).
+data SectionGroupState
+  = GroupingPreamble ![ProseSegment]
+  | GroupingHeading !HeadingLevel !Text !Span ![ProseSegment]
+  deriving stock (Eq, Show)
+
 -- | Parse a CommonMark + GFM document in a single tagless-final pass, returning
 -- heading-delimited sections of span-exact 'ProseSegment's, inline code spans,
--- and inline HTML suppression pragmas.
-parseCommonMarkDocument :: FilePath -> Text -> ParsedMarkdown
+-- and inline HTML suppression pragmas, or an explicit 'MarkdownParseError'.
+parseCommonMarkDocument :: FilePath -> Text -> Either MarkdownParseError ParsedMarkdown
 parseCommonMarkDocument fp docText =
   let spec =
         alertSpec
@@ -311,48 +469,69 @@ parseCommonMarkDocument fp docText =
         <> autolinkSpec
         <> defaultSyntaxSpec
       lineOffs = buildLineOffsetTable docText
-      rawBlocks =
-        case runIdentity (commonmarkWith spec fp docText) of
-          Right (CMBlocks bs) -> bs
-          Left _              -> []
-      resolvedCode =
-        [ (T.strip (ipText p), toSpan fp lineOffs (ipRange p))
-        | b <- rawBlocks
-        , p <- blockInlinePieces b
-        , ipKind p == PieceCode
-        , not (T.null (T.strip (ipText p)))
-        ]
-      directives = extractDirectives fp lineOffs rawBlocks
-      sections = groupIntoSections fp lineOffs rawBlocks
-  in ParsedMarkdown
-       { pmSections   = sections
-       , pmInlineCode = resolvedCode
-       , pmDirectives = directives
-       }
+  in case runIdentity (commonmarkWith spec fp docText) of
+       Left err ->
+         Left (CommonMarkSyntaxError fp (T.pack (show err)))
+       Right (CMBlocks rawBlocks) ->
+         let resolvedCode =
+               mapMaybe (extractInlineCode lineOffs) (concatMap blockInlinePieces rawBlocks)
+             directives = extractDirectives fp lineOffs rawBlocks
+             sections   = groupIntoSections fp lineOffs rawBlocks
+         in Right ParsedMarkdown
+              { pmSections   = sections
+              , pmInlineCode = resolvedCode
+              , pmDirectives = directives
+              }
   where
     blockInlinePieces = \case
-      BlkHeading _ (CMInlines ps) _ -> ps
-      BlkSegment _ (CMInlines ps) _ -> ps
-      BlkDirective _ _              -> []
+      BlkHeading _lvl (CMInlines ps) _rng  -> ps
+      BlkSegment _kind (CMInlines ps) _rng -> ps
+      BlkDirective {}                      -> []
+
+    extractInlineCode lineOffs InlinePiece { ipKind, ipText, ipRange } = case ipKind of
+      PieceCode ->
+        let stripped = T.strip ipText
+        in if T.null stripped
+             then Nothing
+             else Just (stripped, toSpan fp lineOffs ipRange)
+      PieceText      -> Nothing
+      PieceSpace     -> Nothing
+      PieceMath      -> Nothing
+      PieceDirective -> Nothing
 
 extractDirectives :: FilePath -> Array Int Int -> [BlockItem] -> [SuppressionDirective]
 extractDirectives fp lineOffs = concatMap fromBlock
   where
     fromBlock = \case
-      BlkDirective rawTxt mRange ->
-        let sp = toSpan fp lineOffs mRange
-        in maybe [] pure (parseDirectiveComment sp rawTxt)
-      BlkHeading _ (CMInlines ps) _ ->
+      BlkDirective rawTxt rng ->
+        let sp = toSpan fp lineOffs rng
+        in case parseDirectiveComment sp rawTxt of
+             Just dir -> [dir]
+             Nothing  -> []
+      BlkHeading _lvl (CMInlines ps) _rng ->
         fromInlines ps
-      BlkSegment _ (CMInlines ps) _ ->
+      BlkSegment _kind (CMInlines ps) _rng ->
         fromInlines ps
 
-    fromInlines ps =
-      mapMaybe
-        (\p -> if ipKind p == PieceDirective
-                 then parseDirectiveComment (toSpan fp lineOffs (ipRange p)) (ipText p)
-                 else Nothing)
-        ps
+    fromInlines = mapMaybe extractInlineDir
+
+    extractInlineDir InlinePiece { ipKind, ipText, ipRange } = case ipKind of
+      PieceDirective ->
+        parseDirectiveComment (toSpan fp lineOffs ipRange) ipText
+      PieceText  -> Nothing
+      PieceSpace -> Nothing
+      PieceCode  -> Nothing
+      PieceMath  -> Nothing
+
+directiveScopeMap :: Map Text DirectiveScope
+directiveScopeMap =
+  Map.fromList
+    [ ("strict-disable-file", DirDisableFile)
+    , ("strict-disable-next-line", DirDisableNextLine)
+    , ("strict-disable-line", DirDisableLine)
+    , ("strict-disable", DirDisableBlock)
+    , ("strict-enable", DirEnableBlock)
+    ]
 
 parseDirectiveComment :: Span -> Text -> Maybe SuppressionDirective
 parseDirectiveComment sp rawHtml =
@@ -365,14 +544,11 @@ parseDirectiveComment sp rawHtml =
              toks = filter (not . T.null) $
                T.words (T.map (\c -> if c == ',' then ' ' else c) beforeReason)
          in case toks of
-              (cmd : sels) -> case T.toCaseFold cmd of
-                "strict-disable-file"      -> mk DirDisableFile sels
-                "strict-disable-next-line" -> mk DirDisableNextLine sels
-                "strict-disable-line"      -> mk DirDisableLine sels
-                "strict-disable"           -> mk DirDisableBlock sels
-                "strict-enable"            -> mk DirEnableBlock sels
-                _                          -> Nothing
               [] -> Nothing
+              cmd : sels ->
+                case Map.lookup (T.toCaseFold cmd) directiveScopeMap of
+                  Just scope -> mk scope sels
+                  Nothing    -> Nothing
        else Nothing
   where
     mk scope sels = Just SuppressionDirective
@@ -383,102 +559,204 @@ parseDirectiveComment sp rawHtml =
       }
 
 -- | Precompute 0-indexed character offset at the start of every 1-indexed line
--- so Parsec (line, col) pairs map to 'Pos' in O(1) time.
+-- (plus an EOF sentinel bounded by @T.length txt@) so Parsec @(line, col)@
+-- pairs map to 'Pos' in O(1) time with strictly monotonic offsets.
 buildLineOffsetTable :: Text -> Array Int Int
 buildLineOffsetTable txt =
-  let ls = T.lines txt
-      n  = max 1 (length ls + 2)
-      offs = scanl (\acc l -> acc + T.length l + 1) 0 ls <> [T.length txt, T.length txt]
-  in listArray (1, n) (take n offs)
+  let totalLen = T.length txt
+      ls       = T.lines txt
+      n        = length ls + 1
+      offs     = scanl (\acc l -> min totalLen (acc + T.length l + 1)) 0 ls
+  in listArray (1, n) offs
 
 sourcePosToPos :: Array Int Int -> SourcePos -> Pos
 sourcePosToPos lineOffs sp =
-  let ln  = sourceLine sp
-      col = sourceColumn sp
-      (_, maxLn) = bounds lineOffs
-      clampedLn  = max 1 (min maxLn ln)
-      baseOff    = lineOffs ! clampedLn
-  in Pos ln col (baseOff + max 0 (col - 1))
+  let (minLn, maxLn) = bounds lineOffs
+      clampedLn      = max minLn (min maxLn (sourceLine sp))
+      rawCol         = max 1 (sourceColumn sp)
+      baseOff        = lineOffs ! clampedLn
+      maxOff         = lineOffs ! maxLn
+      lineEndOff     =
+        if clampedLn < maxLn
+          then max baseOff (lineOffs ! (clampedLn + 1))
+          else maxOff
+      clampedOff     = min maxOff (min lineEndOff (baseOff + rawCol - 1))
+      clampedCol     = max 1 (clampedOff - baseOff + 1)
+  in Pos clampedLn clampedCol clampedOff
 
-toSpan :: FilePath -> Array Int Int -> Maybe SourceRange -> Span
-toSpan fp lineOffs = \case
-  Just (SourceRange ((p1, p2) : rest)) ->
-    let endP = case reverse ((p1, p2) : rest) of
-          ((_, pn) : _) -> pn
-          []            -> p2
-    in Span fp (sourcePosToPos lineOffs p1) (sourcePosToPos lineOffs endP)
-  _ -> dummySpan fp
+toConcreteSpan :: FilePath -> Array Int Int -> RangeLatch -> Maybe Span
+toConcreteSpan fp lineOffs = \case
+  RangeUnlatched ->
+    Nothing
+  RangeLatched (SourceRange pairs) ->
+    case pairs of
+      [] -> Nothing
+      (pStart, pEnd) : rest ->
+        let lastEnd = snd (NE.last ((pStart, pEnd) :| rest))
+        in Just (Span fp (sourcePosToPos lineOffs pStart) (sourcePosToPos lineOffs lastEnd))
+
+toSpan :: FilePath -> Array Int Int -> RangeLatch -> Span
+toSpan fp lineOffs rl = case toConcreteSpan fp lineOffs rl of
+  Just sp -> sp
+  Nothing -> dummySpan fp
 
 inlinesToPlainTitle :: CMInlines -> Text
 inlinesToPlainTitle (CMInlines ps) =
-  T.strip $ T.concat
-    [ case ipKind p of
-        PieceSpace     -> " "
-        PieceDirective -> ""
-        _              -> ipText p
-    | p <- ps
-    ]
+  T.strip $ T.concat (map pieceTitleText ps)
+  where
+    pieceTitleText InlinePiece { ipKind, ipText } = case ipKind of
+      PieceSpace     -> " "
+      PieceDirective -> ""
+      PieceText      -> ipText
+      PieceCode      -> ipText
+      PieceMath      -> ipText
 
 -- | Group linear block items into heading-delimited 'ParsedSection's, omitting
 -- attributed third-party `> blockQuote` segments and inline directives from prose.
 groupIntoSections :: FilePath -> Array Int Int -> [BlockItem] -> [ParsedSection]
-groupIntoSections fp lineOffs = go Nothing []
+groupIntoSections fp lineOffs = go (GroupingPreamble [])
   where
-    go :: Maybe (Int, Text, Span) -> [ProseSegment] -> [BlockItem] -> [ParsedSection]
-    go mHdr segsRev [] =
-      emitSec mHdr (reverse segsRev)
-    go mHdr segsRev (BlkDirective _ _ : rest) =
-      go mHdr segsRev rest
-    go mHdr segsRev (BlkHeading lvl il mRange : rest) =
-      let title   = inlinesToPlainTitle il
-          hdrSpan = toSpan fp lineOffs mRange
-      in emitSec mHdr (reverse segsRev)
-         <> go (Just (lvl, title, hdrSpan)) [] rest
-    go mHdr segsRev (BlkSegment kind il mRange : rest)
-      -- Skip third-party attributed `> blockQuote` prose while keeping `> [!NOTE]` alerts!
-      | kind == SegBlockQuote =
-          go mHdr segsRev rest
-      | otherwise =
-          let segSpan = toSpan fp lineOffs mRange
-              pieces  = coalesceTouchingPieces fp lineOffs (unCMInlines il)
-              seg     = ProseSegment kind segSpan pieces
-          in if null pieces
-               then go mHdr segsRev rest
-               else go mHdr (seg : segsRev) rest
+    go :: SectionGroupState -> [BlockItem] -> [ParsedSection]
+    go st [] =
+      flushSection st
+    go st (blk : rest) = case blk of
+      BlkDirective {} ->
+        go st rest
+      BlkHeading lvl il rng ->
+        let title   = inlinesToPlainTitle il
+            hdrSpan = toSpan fp lineOffs rng
+        in flushSection st <> go (GroupingHeading lvl title hdrSpan []) rest
+      BlkSegment kind il rng ->
+        case kind of
+          -- Skip third-party attributed `> blockQuote` prose while keeping `> [!NOTE]` alerts!
+          SegBlockQuote ->
+            go st rest
+          SegParagraph ->
+            appendSeg kind il rng st rest
+          SegListItem ->
+            appendSeg kind il rng st rest
+          SegAlert {} ->
+            appendSeg kind il rng st rest
+          SegTableCell ->
+            appendSeg kind il rng st rest
 
-    emitSec :: Maybe (Int, Text, Span) -> [ProseSegment] -> [ParsedSection]
-    emitSec Nothing [] = []
-    emitSec Nothing segs =
-      [ ParsedSection 0 "(Preamble)" (dummySpan fp) segs ]
-    emitSec (Just (lvl, title, sp)) segs =
-      [ ParsedSection lvl title sp segs ]
+    appendSeg :: SegmentKind -> CMInlines -> RangeLatch -> SectionGroupState -> [BlockItem] -> [ParsedSection]
+    appendSeg kind il rng st rest =
+      let segSpan = toSpan fp lineOffs rng
+          pieces  = coalesceTouchingPieces fp lineOffs (unCMInlines il)
+          seg     = ProseSegment kind segSpan pieces
+      in if null pieces
+           then go st rest
+           else go (pushSeg seg st) rest
 
--- | Coalesce adjacent 'PieceText' runs emitted by CommonMark's fine-grained
+    pushSeg :: ProseSegment -> SectionGroupState -> SectionGroupState
+    pushSeg seg = \case
+      GroupingPreamble segsRev ->
+        GroupingPreamble (seg : segsRev)
+      GroupingHeading lvl title sp segsRev ->
+        GroupingHeading lvl title sp (seg : segsRev)
+
+    flushSection :: SectionGroupState -> [ParsedSection]
+    flushSection = \case
+      GroupingPreamble [] ->
+        []
+      GroupingPreamble segsRev ->
+        [ ParsedSection
+            { psecFile     = fp
+            , psecHeader   = PreambleHeader
+            , psecSegments = reverse segsRev
+            }
+        ]
+      GroupingHeading lvl title sp segsRev ->
+        [ ParsedSection
+            { psecFile     = fp
+            , psecHeader   = HeadingHeader lvl title sp
+            , psecSegments = reverse segsRev
+            }
+        ]
+
+data CoalesceAtom
+  = AtomBarrier
+  | AtomProse !(Maybe Span) !ProsePiece
+  deriving stock (Eq, Show)
+
+-- | Coalesce adjacent 'ProseText' runs emitted by CommonMark's fine-grained
 -- symbol tokenizer (e.g. `"Node"` + `"."` + `"js"` or `"don"` + `"'"` + `"t"`)
--- ONLY when their source spans are strictly contiguous (`spanEnd a == spanStart b`)!
+-- ONLY when both pieces have concrete non-empty strictly contiguous spans
+-- (`spanEnd a == spanStart b`) and identical focus flags!
 coalesceTouchingPieces
   :: FilePath
   -> Array Int Int
   -> [InlinePiece]
-  -> [(Span, PieceKind, Bool, Text)]
+  -> [ProsePiece]
 coalesceTouchingPieces fp lineOffs rawPs =
-  let located =
-        [ (toSpan fp lineOffs (ipRange p), ipKind p, ipFocused p, ipText p)
-        | p <- rawPs
-        ]
-  in dropNonProse (mergeAdjacentText located)
+  mergeAtoms (map toAtom rawPs)
   where
-    mergeAdjacentText = \case
-      [] -> []
-      (s1, PieceText, f1, t1) : (s2, PieceText, f2, t2) : rest
-        | spanEnd s1 == spanStart s2 ->
-            mergeAdjacentText ((mergeSpan s1 s2, PieceText, f1 || f2, t1 <> t2) : rest)
-      x : xs -> x : mergeAdjacentText xs
+    toAtom InlinePiece { ipKind, ipText, ipFocused, ipRange } =
+      let mConcreteSpan = toConcreteSpan fp lineOffs ipRange
+          resolvedSpan  = case mConcreteSpan of
+            Just sp -> sp
+            Nothing -> dummySpan fp
+      in case ipKind of
+           PieceSpace     -> AtomBarrier
+           PieceDirective -> AtomBarrier
+           PieceText ->
+             mkProseAtom mConcreteSpan resolvedSpan ProseText ipFocused ipText
+           PieceCode ->
+             mkProseAtom mConcreteSpan resolvedSpan ProseCode ipFocused ipText
+           PieceMath ->
+             mkProseAtom mConcreteSpan resolvedSpan ProseMath ipFocused ipText
 
-    dropNonProse xs =
-      [ item
-      | item@(_, k, _, txt) <- xs
-      , k /= PieceSpace
-      , k /= PieceDirective
-      , not (T.null txt)
-      ]
+    mkProseAtom mConcreteSpan resolvedSpan kind isFoc txt
+      | T.null txt = AtomBarrier
+      | otherwise =
+          AtomProse mConcreteSpan ProsePiece
+            { ppSpan    = resolvedSpan
+            , ppKind    = kind
+            , ppFocused = isFoc
+            , ppText    = txt
+            }
+
+    mergeAtoms = \case
+      [] -> []
+      AtomBarrier : rest ->
+        mergeAtoms rest
+      AtomProse mSp1 p1 : rest ->
+        case rest of
+          [] ->
+            [p1]
+          AtomBarrier : restAfterBarrier ->
+            p1 : mergeAtoms restAfterBarrier
+          AtomProse mSp2 p2 : rest2 ->
+            case canMergeProse (mSp1, p1) (mSp2, p2) of
+              Just merged ->
+                mergeAtoms (AtomProse (Just (ppSpan merged)) merged : rest2)
+              Nothing ->
+                p1 : mergeAtoms (AtomProse mSp2 p2 : rest2)
+
+    canMergeProse (mSp1, p1) (mSp2, p2) =
+      case mSp1 of
+        Nothing -> Nothing
+        Just s1 ->
+          case mSp2 of
+            Nothing -> Nothing
+            Just s2 ->
+              case ppKind p1 of
+                ProseCode -> Nothing
+                ProseMath -> Nothing
+                ProseText ->
+                  case ppKind p2 of
+                    ProseCode -> Nothing
+                    ProseMath -> Nothing
+                    ProseText
+                      | ppFocused p1 == ppFocused p2
+                      , spanStart s1 /= spanEnd s1
+                      , spanStart s2 /= spanEnd s2
+                      , spanEnd s1 == spanStart s2 ->
+                          Just ProsePiece
+                            { ppSpan    = mergeSpan s1 s2
+                            , ppKind    = ProseText
+                            , ppFocused = ppFocused p1
+                            , ppText    = ppText p1 <> ppText p2
+                            }
+                      | otherwise -> Nothing

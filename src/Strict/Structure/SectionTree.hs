@@ -1,3 +1,5 @@
+{-# LANGUAGE NamedFieldPuns #-}
+
 -- | Genre- and RST-typed algebraic rose-tree model of Markdown document
 -- hierarchy (Mann & Thompson 1988; Swales 1990; Genette 1997) with:
 --   * Dependent Document-Root Topic Projection (\Pi (x_doc : Topic). Record{...})
@@ -6,14 +8,19 @@
 --   * Neo-Davidsonian Eventuality Jaccard/Gini vs Degeneracy-Free Lexicalized JSD
 module Strict.Structure.SectionTree
   ( LifecycleStage (..)
+  , PlatformFiber (..)
+  , renderPlatformFiber
   , SectionRole (..)
   , renderSectionRole
   , RawSection (..)
   , SectionNode (..)
   , StructureAlgo (..)
   , SiblingRelation (..)
+  , OverlapPolicy (..)
+  , relationOverlapPolicy
   , SiblingPairMetric (..)
   , StructureStats (..)
+  , StructureAccum (..)
   , StructureResult (..)
   , classifyHeadingRole
   , parseMarkdownSections
@@ -26,18 +33,26 @@ module Strict.Structure.SectionTree
 
 import Data.Char (isAlphaNum)
 import Data.List (sort)
+import qualified Data.List as L
+import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (listToMaybe, mapMaybe, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import Strict.Config (ThresholdConfig (..), defaultThresholdConfig)
 import Strict.Markdown.CommonMark
-  ( ParsedMarkdown (..)
+  ( MarkdownParseError
+  , ParsedMarkdown (..)
   , ParsedSection (..)
   , ProseSegment
   , parseCommonMarkDocument
+  , psecLevel
+  , psecTitle
+  , psecTitleSpan
   )
 import Strict.Semantics.LogicalForm
 import Strict.Semantics.Sort
@@ -52,6 +67,39 @@ data LifecycleStage
   | StageMutate    -- ^ Update, Upgrade, Migration, Refresh
   | StageTeardown  -- ^ Uninstall, Removal, Cleanup, Restore
   deriving stock (Eq, Ord, Show)
+
+-- | Closed vocabulary of dependent target/platform fibers recognized under
+-- \Pi (target : Env). Spec(target).
+data PlatformFiber
+  = FiberCLI
+  | FiberDesktop
+  | FiberWeb
+  | FiberMobile
+  | FiberLinux
+  | FiberMacOS
+  | FiberWindows
+  | FiberWSL
+  | FiberDocker
+  | FiberNix
+  | FiberHomebrew
+  | FiberCargo
+  deriving stock (Eq, Ord, Enum, Bounded, Show)
+
+-- | Render a 'PlatformFiber' to its canonical lowercase tag.
+renderPlatformFiber :: PlatformFiber -> Text
+renderPlatformFiber = \case
+  FiberCLI      -> "cli"
+  FiberDesktop  -> "desktop"
+  FiberWeb      -> "web"
+  FiberMobile   -> "mobile"
+  FiberLinux    -> "linux"
+  FiberMacOS    -> "macos"
+  FiberWindows  -> "windows"
+  FiberWSL      -> "wsl"
+  FiberDocker   -> "docker"
+  FiberNix      -> "nix"
+  FiberHomebrew -> "homebrew"
+  FiberCargo    -> "cargo"
 
 -- | Discourse module sort (\Sigma_{sec}) assigned to each heading node under
 -- Rhetorical Structure Theory (RST) and Swalesian Genre Move Analysis.
@@ -71,7 +119,7 @@ data SectionRole
   | RoleLifecycle !LifecycleStage
     -- ^ Procedural lifecycle transition move. Distinct stages over the same
     -- binary/script are dual state operations, not redundant claims!
-  | RolePlatformFiber !Text
+  | RolePlatformFiber !PlatformFiber
     -- ^ Dependent product projection \Pi (target : Env). Spec(target) (`CLI`,
     -- `Desktop`, `Web`, `Mobile`, `Linux`, `macOS`, `Windows`, `Docker`).
   | RoleConceptual
@@ -86,8 +134,21 @@ renderSectionRole = \case
   RoleParatext         -> "Paratext"
   RoleCatalog          -> "CatalogIndex"
   RoleLifecycle st     -> "Lifecycle(" <> T.pack (show st) <> ")"
-  RolePlatformFiber pf -> "PlatformFiber(" <> pf <> ")"
+  RolePlatformFiber pf -> "PlatformFiber(" <> renderPlatformFiber pf <> ")"
   RoleConceptual       -> "ConceptualCoproduct"
+
+platformTokenMap :: Map Text PlatformFiber
+platformTokenMap =
+  Map.fromList
+    [ ("linux", FiberLinux)
+    , ("macos", FiberMacOS)
+    , ("windows", FiberWindows)
+    , ("wsl", FiberWSL)
+    , ("docker", FiberDocker)
+    , ("nix", FiberNix)
+    , ("homebrew", FiberHomebrew)
+    , ("cargo", FiberCargo)
+    ]
 
 -- | Classify a heading's rhetorical module role from its level, sibling H1 count,
 -- and normalized heading tokens.
@@ -99,12 +160,11 @@ classifyHeadingRole numH1 lvl rawTitle
       RoleParatext
   | any (`elem` catalogStems) toks || any (`T.isInfixOf` low) catalogPhrases =
       RoleCatalog
-  | Just pf <- detectPlatformFiber low toks =
-      RolePlatformFiber pf
-  | Just st <- detectLifecycleStage low toks =
-      RoleLifecycle st
-  | otherwise =
-      RoleConceptual
+  | otherwise = case detectPlatformFiber low toks of
+      Just pf -> RolePlatformFiber pf
+      Nothing -> case detectLifecycleStage low toks of
+        Just st -> RoleLifecycle st
+        Nothing -> RoleConceptual
   where
     low  = T.toCaseFold (T.strip rawTitle)
     toks = T.words $ T.map (\c -> if isAlphaNum c then c else ' ') low
@@ -126,15 +186,16 @@ classifyHeadingRole numH1 lvl rawTitle
     catalogPhrases =
       [ "api reference", "cli reference", "command reference", "feature matrix" ]
 
+    detectPlatformFiber :: Text -> [Text] -> Maybe PlatformFiber
     detectPlatformFiber l ws
-      | l `elem` ["cli", "command line", "terminal", "tui"] = Just "cli"
-      | l `elem` ["desktop", "gui", "gpui", "electron"]     = Just "desktop"
-      | l `elem` ["web", "browser", "web ui", "server"]     = Just "web"
-      | l `elem` ["mobile", "ios", "android"]               = Just "mobile"
-      | any (`elem` ["linux", "macos", "windows", "wsl", "docker", "nix", "homebrew", "cargo"]) ws
-      , length ws <= 2 = Just l
+      | l `elem` ["cli", "command line", "terminal", "tui"] = Just FiberCLI
+      | l `elem` ["desktop", "gui", "gpui", "electron"]     = Just FiberDesktop
+      | l `elem` ["web", "browser", "web ui", "server"]     = Just FiberWeb
+      | l `elem` ["mobile", "ios", "android"]               = Just FiberMobile
+      | length ws <= 2 = listToMaybe (mapMaybe (`Map.lookup` platformTokenMap) ws)
       | otherwise = Nothing
 
+    detectLifecycleStage :: Text -> [Text] -> Maybe LifecycleStage
     detectLifecycleStage l ws
       | any (`elem` ["uninstall", "uninstalling", "removal", "remove", "teardown", "cleanup", "clean", "restore"]) ws =
           Just StageTeardown
@@ -182,6 +243,23 @@ data SiblingRelation
   | RelHeterogeneousMoves   -- ^ Distinct Swalesian macro-moves / Catalog / Paratext
   deriving stock (Eq, Ord, Show)
 
+-- | Orthogonality enforcement policy associated with a 'SiblingRelation'.
+data OverlapPolicy
+  = OverlapExempt
+  | OverlapRelaxedCrossPhase !Int !Double
+  | OverlapStrictPeer
+  deriving stock (Eq, Show)
+
+-- | Unified policy mapping governing both diagnostic emission ('E501') and
+-- summary telemetry inclusion.
+relationOverlapPolicy :: SiblingRelation -> OverlapPolicy
+relationOverlapPolicy = \case
+  RelHeterogeneousMoves  -> OverlapExempt
+  RelDistinctLifecycle   -> OverlapRelaxedCrossPhase 3 0.55
+  RelDistinctPlatform    -> OverlapRelaxedCrossPhase 3 0.55
+  RelCoproductPeers      -> OverlapStrictPeer
+  RelSameLifecycleRedund -> OverlapStrictPeer
+
 data SiblingPairMetric = SiblingPairMetric
   { spmLeftTitle    :: !Text
   , spmRightTitle   :: !Text
@@ -206,6 +284,22 @@ data StructureStats = StructureStats
   }
   deriving stock (Eq, Show)
 
+-- | Monoidal accumulator collected while traversing the section tree.
+data StructureAccum = StructureAccum
+  { saDiags   :: ![Diagnostic]
+  , saGini    :: ![Double]
+  , saEntropy :: ![Double]
+  , saPairs   :: ![SiblingPairMetric]
+  }
+  deriving stock (Eq, Show)
+
+instance Semigroup StructureAccum where
+  StructureAccum d1 g1 e1 p1 <> StructureAccum d2 g2 e2 p2 =
+    StructureAccum (d1 <> d2) (g1 <> g2) (e1 <> e2) (p1 <> p2)
+
+instance Monoid StructureAccum where
+  mempty = StructureAccum [] [] [] []
+
 data StructureResult = StructureResult
   { srDiagnostics :: ![Diagnostic]
   , srStats       :: !StructureStats
@@ -216,22 +310,23 @@ data StructureResult = StructureResult
 -- via the tagless-final CommonMark frontend (supporting ATX & Setext headings,
 -- emphasis/strong focus, GFM pipe tables, alerts, task lists, math, and
 -- strikethrough elision with zero coordinate remapping).
-parseMarkdownSections :: FilePath -> Text -> [RawSection]
-parseMarkdownSections fp doc =
-  let pm = parseCommonMarkDocument fp doc
-  in [ RawSection
-         { rsLevel     = psecLevel ps
-         , rsTitle     = psecTitle ps
-         , rsTitleSpan = psecTitleSpan ps
-         , rsSegments  = psecSegments ps
-         }
-     | ps <- pmSections pm
-     ]
+parseMarkdownSections :: FilePath -> Text -> Either MarkdownParseError [RawSection]
+parseMarkdownSections fp doc = do
+  pm <- parseCommonMarkDocument fp doc
+  pure
+    [ RawSection
+        { rsLevel     = psecLevel ps
+        , rsTitle     = psecTitle ps
+        , rsTitleSpan = psecTitleSpan ps
+        , rsSegments  = psecSegments ps
+        }
+    | ps <- pmSections pm
+    ]
 
 -- | Fold a flat list of heading-delimited sections into a genre-typed rose tree.
 buildSectionTree :: FilePath -> [(RawSection, a)] -> SectionNode (Maybe a)
 buildSectionTree fp items =
-  let numH1 = length [() | (rs, _) <- items, rsLevel rs == 1]
+  let numH1 = length (filter ((== 1) . rsLevel . fst) items)
   in SectionNode
        { snLevel     = 0
        , snTitle     = "(Document Root)"
@@ -242,12 +337,12 @@ buildSectionTree fp items =
        }
   where
     buildForest :: Int -> [(RawSection, a)] -> [SectionNode (Maybe a)]
-    buildForest _ [] = []
+    buildForest _numH1 [] = []
     buildForest numH1 ((rs, payload) : rest) =
       let lvl = rsLevel rs
           role = classifyHeadingRole numH1 lvl (rsTitle rs)
           (descendants, siblingsAndUp) =
-            span (\(r, _) -> rsLevel r > lvl && lvl > 0) rest
+            span (\(r, _childPayload) -> rsLevel r > lvl && lvl > 0) rest
           node = SectionNode
             { snLevel     = lvl
             , snTitle     = rsTitle rs
@@ -266,30 +361,34 @@ extractGlobalTopics :: SectionNode (Maybe ([SentenceLF], Int)) -> Set Text
 extractGlobalTopics root =
   Set.fromList $ concatMap docRootTokens (root : snChildren root)
   where
-    docRootTokens node
-      | snRole node == RoleDocRoot =
-          let rawWords = T.words (T.map (\c -> if isAlphaNum c || c == '-' || c == '_' then c else ' ') (snTitle node))
-              -- Single-token or camelCase/identifier H1 titles bind project names (e.g. `# rustDSH`)
-              titleToks =
-                [ T.toCaseFold w
-                | length rawWords <= 2
-                , w <- rawWords
-                , T.length w >= 2
-                , T.toCaseFold w `notElem` genericHeaderNouns
+    docRootTokens node = case snRole node of
+      RoleDocRoot ->
+        let rawWords = T.words (T.map (\c -> if isAlphaNum c || c == '-' || c == '_' then c else ' ') (snTitle node))
+            -- Single-token or camelCase/identifier H1 titles bind project names (e.g. `# rustDSH`)
+            titleToks =
+              [ T.toCaseFold w
+              | length rawWords <= 2
+              , w <- rawWords
+              , T.length w >= 2
+              , T.toCaseFold w `notElem` genericHeaderNouns
+              ]
+            -- Definitional copula in H1 lead ("`rdsh` (`rustDSH`) is a Rust wrapper...")
+            preambleSubjs = case snPayload node of
+              Just (sents, _tokCount) ->
+                [ stripPrefixKey (entityCanonicalKey ag)
+                | s <- sents
+                , c <- NE.toList (sentenceClauses s)
+                , clfPredLemma c == "be"
+                , ag <- maybeToList (clfAgent c)
                 ]
-              -- Definitional copula in H1 lead ("`rdsh` (`rustDSH`) is a Rust wrapper...")
-              preambleSubjs = case snPayload node of
-                Just (sents, _) ->
-                  [ stripPrefixKey (entityCanonicalKey ag)
-                  | s <- sents
-                  , c <- sentenceClauses s
-                  , clfPredLemma c == "be"
-                  , Just ag <- [clfAgent c]
-                  ]
-                Nothing -> []
-          in filter (\t -> not (T.null t) && t `notElem` ("caller" : "author" : genericHeaderNouns))
-               (titleToks <> preambleSubjs)
-      | otherwise = []
+              Nothing -> []
+        in filter (\t -> not (T.null t) && t `notElem` ("caller" : "author" : genericHeaderNouns))
+             (titleToks <> preambleSubjs)
+      RoleParatext         -> []
+      RoleCatalog          -> []
+      RoleLifecycle {}     -> []
+      RolePlatformFiber {} -> []
+      RoleConceptual       -> []
 
     genericHeaderNouns =
       [ "document", "root", "preamble", "architecture", "specification", "overview"
@@ -330,20 +429,20 @@ analyzeStructureWith
   -> StructureResult
 analyzeStructureWith thresh algo root =
   let globalTopics = extractGlobalTopics root
-      (diags, giniVals, entVals, pairs) = walkNode globalTopics root
+      StructureAccum { saDiags, saGini, saEntropy, saPairs } = walkNode globalTopics root
       rolesList = collectRoles root
-      coproductPairs = [ pm | pm <- pairs, isEvaluatedRelation (spmRelation pm) ]
+      evaluatedPairs = [ pm | pm <- saPairs, isEvaluatedRelation (spmRelation pm) ]
   in StructureResult
-       { srDiagnostics = diags
+       { srDiagnostics = saDiags
        , srStats = StructureStats
            { ssNumSections          = length rolesList
            , ssGlobalTopics         = Set.toList globalTopics
            , ssSectionRoles         = rolesList
-           , ssMaxGiniImbalance     = maximum (0.0 : giniVals)
-           , ssMinNormalizedEntropy = minimum (1.0 : entVals)
-           , ssMaxJaccardOverlap    = maximum (0.0 : map spmJaccard coproductPairs)
-           , ssMinSiblingJSD        = minimum (1.0 : map spmJSD coproductPairs)
-           , ssPairMetrics          = pairs
+           , ssMaxGiniImbalance     = L.foldl' max 0.0 saGini
+           , ssMinNormalizedEntropy = L.foldl' min 1.0 saEntropy
+           , ssMaxJaccardOverlap    = L.foldl' max 0.0 (map spmJaccard evaluatedPairs)
+           , ssMinSiblingJSD        = L.foldl' min 1.0 (map spmJSD evaluatedPairs)
+           , ssPairMetrics          = saPairs
            }
        }
   where
@@ -354,89 +453,103 @@ analyzeStructureWith thresh algo root =
     walkNode
       :: Set Text
       -> SectionNode (Maybe ([SentenceLF], Int))
-      -> ([Diagnostic], [Double], [Double], [SiblingPairMetric])
+      -> StructureAccum
     walkNode gTopics node =
       let dilutionDiag = checkDilution thresh node
-          (sibDiags, gList, hList, pairList) =
-            checkSiblingPartition thresh gTopics algo (snChildren node)
-          childRes = map (walkNode gTopics) (snChildren node)
-      in ( dilutionDiag <> sibDiags <> concat [d | (d, _, _, _) <- childRes]
-         , gList <> concat [g | (_, g, _, _) <- childRes]
-         , hList <> concat [h | (_, _, h, _) <- childRes]
-         , pairList <> concat [p | (_, _, _, p) <- childRes]
-         )
+          sibAccum     = checkSiblingPartition thresh gTopics algo (snChildren node)
+          childAccum   = mconcat (map (walkNode gTopics) (snChildren node))
+      in StructureAccum dilutionDiag [] [] [] <> sibAccum <> childAccum
 
 isEvaluatedRelation :: SiblingRelation -> Bool
-isEvaluatedRelation = \case
-  RelCoproductPeers      -> True
-  RelSameLifecycleRedund -> True
-  _                      -> False
+isEvaluatedRelation rel = case relationOverlapPolicy rel of
+  OverlapExempt               -> False
+  OverlapRelaxedCrossPhase {} -> True
+  OverlapStrictPeer           -> True
 
 -- | Determine the algebraic relation between two sibling sections under RST /
 -- Swalesian genre rules.
 classifySiblingRelation :: SectionRole -> SectionRole -> SiblingRelation
-classifySiblingRelation r1 r2 = case (r1, r2) of
-  (RoleParatext, _) -> RelHeterogeneousMoves
-  (_, RoleParatext) -> RelHeterogeneousMoves
-  (RoleCatalog, _)  -> RelHeterogeneousMoves
-  (_, RoleCatalog)  -> RelHeterogeneousMoves
-  (RoleDocRoot, _)  -> RelHeterogeneousMoves
-  (_, RoleDocRoot)  -> RelHeterogeneousMoves
-  (RolePlatformFiber p1, RolePlatformFiber p2)
-    | p1 /= p2      -> RelDistinctPlatform
-    | otherwise     -> RelCoproductPeers
-  (RolePlatformFiber _, RoleLifecycle _) -> RelDistinctLifecycle
-  (RoleLifecycle _, RolePlatformFiber _) -> RelDistinctLifecycle
-  (RoleLifecycle s1, RoleLifecycle s2)
-    | s1 /= s2      -> RelDistinctLifecycle
-    | otherwise     -> RelSameLifecycleRedund
-  (RoleConceptual, RoleConceptual) -> RelCoproductPeers
-  _ -> RelHeterogeneousMoves
+classifySiblingRelation r1 r2 = case r1 of
+  RoleDocRoot  -> RelHeterogeneousMoves
+  RoleParatext -> RelHeterogeneousMoves
+  RoleCatalog  -> RelHeterogeneousMoves
+  RolePlatformFiber p1 -> case r2 of
+    RoleDocRoot          -> RelHeterogeneousMoves
+    RoleParatext         -> RelHeterogeneousMoves
+    RoleCatalog          -> RelHeterogeneousMoves
+    RolePlatformFiber p2 -> if p1 /= p2 then RelDistinctPlatform else RelCoproductPeers
+    RoleLifecycle {}     -> RelDistinctLifecycle
+    RoleConceptual       -> RelHeterogeneousMoves
+  RoleLifecycle s1 -> case r2 of
+    RoleDocRoot          -> RelHeterogeneousMoves
+    RoleParatext         -> RelHeterogeneousMoves
+    RoleCatalog          -> RelHeterogeneousMoves
+    RolePlatformFiber {} -> RelDistinctLifecycle
+    RoleLifecycle s2     -> if s1 /= s2 then RelDistinctLifecycle else RelSameLifecycleRedund
+    RoleConceptual       -> RelHeterogeneousMoves
+  RoleConceptual -> case r2 of
+    RoleDocRoot          -> RelHeterogeneousMoves
+    RoleParatext         -> RelHeterogeneousMoves
+    RoleCatalog          -> RelHeterogeneousMoves
+    RolePlatformFiber {} -> RelHeterogeneousMoves
+    RoleLifecycle {}     -> RelHeterogeneousMoves
+    RoleConceptual       -> RelCoproductPeers
 
 checkDilution :: ThresholdConfig -> SectionNode (Maybe ([SentenceLF], Int)) -> [Diagnostic]
-checkDilution ThresholdConfig {..} node
-  | snRole node `elem` [RoleParatext, RoleCatalog, RoleDocRoot] = []
-  | otherwise =
-      case snPayload node of
-        Just (sents, tokCount)
-          | tokCount >= tcDilutionMinTokens ->
-              let groundedProps = sum (map countGroundedAssertions sents)
-                  ratio = fromIntegral groundedProps / fromIntegral (max 1 tokCount) :: Double
-              in if groundedProps == 0 || ratio < tcDilutionMinRatio
-                   then
-                     [ Diagnostic
-                         { diagCode = E503_PropositionalDilution
-                         , diagSeverity = SevWarning
-                         , diagSpan = snTitleSpan node
-                         , diagHeadline =
-                             "Low propositional density in section \"" <> snTitle node
-                             <> "\" (" <> T.pack (show groundedProps) <> " grounded assertions across "
-                             <> T.pack (show tokCount) <> " tokens)"
-                         , diagExplanation =
-                             "Gricean Quantity check (T-GriceQuantity) measures grounded neo-Davidsonian "
-                             <> "eventualities per surface token; ratio " <> fmtDbl ratio
-                             <> " falls below " <> fmtDbl tcDilutionMinRatio <> "."
-                         , diagAlgorithm = "Propositional-to-Token Density (T-GriceQuantity)"
-                         , diagPatches = []
-                         }
-                     ]
-                   else []
-        _ -> []
+checkDilution ThresholdConfig { tcDilutionMinTokens, tcDilutionMinRatio } node =
+  case snRole node of
+    RoleParatext         -> []
+    RoleCatalog          -> []
+    RoleDocRoot          -> []
+    RoleLifecycle {}     -> checkBody
+    RolePlatformFiber {} -> checkBody
+    RoleConceptual       -> checkBody
+  where
+    checkBody = case snPayload node of
+      Nothing -> []
+      Just (sents, tokCount)
+        | tokCount >= tcDilutionMinTokens ->
+            let groundedProps = sum (map countGroundedAssertions sents)
+                ratio = fromIntegral groundedProps / fromIntegral (max 1 tokCount) :: Double
+            in if groundedProps == 0 || ratio < tcDilutionMinRatio
+                 then
+                   [ Diagnostic
+                       { diagCode = E503_PropositionalDilution
+                       , diagSeverity = SevWarning
+                       , diagSpan = snTitleSpan node
+                       , diagHeadline =
+                           "Low propositional density in section \"" <> snTitle node
+                           <> "\" (" <> T.pack (show groundedProps) <> " grounded assertions across "
+                           <> T.pack (show tokCount) <> " tokens)"
+                       , diagExplanation =
+                           "Gricean Quantity check (T-GriceQuantity) measures grounded neo-Davidsonian "
+                           <> "eventualities per surface token; ratio " <> fmtDbl ratio
+                           <> " falls below " <> fmtDbl tcDilutionMinRatio <> "."
+                       , diagAlgorithm = "Propositional-to-Token Density (T-GriceQuantity)"
+                       , diagPatches = []
+                       }
+                   ]
+                 else []
+        | otherwise -> []
 
 checkSiblingPartition
   :: ThresholdConfig
   -> Set Text
   -> StructureAlgo
   -> [SectionNode (Maybe ([SentenceLF], Int))]
-  -> ([Diagnostic], [Double], [Double], [SiblingPairMetric])
-checkSiblingPartition ThresholdConfig {..} gTopics algo siblings =
+  -> StructureAccum
+checkSiblingPartition ThresholdConfig { tcGiniImbalance, tcShannonImbalance, tcJaccardOverlap, tcJsdOverlap } gTopics algo siblings =
   let realSibs = [ s | s <- siblings, snLevel s > 0 ]
       -- Propositional balance (E502) ONLY applies across homogeneous RoleConceptual peers
       -- (never penalizing a 1-line `License` or a 50-item `Plugins` catalog!)
-      conceptualSibs = [ s | s <- realSibs, snRole s == RoleConceptual ]
-      propCounts     = map subtreePropositions conceptualSibs
-      gini           = giniCoefficient (map fromIntegral propCounts)
-      normH          = normalizedShannonEntropy (map fromIntegral propCounts)
+      conceptualPairs =
+        [ (s, subtreePropositions s)
+        | s <- realSibs
+        , snRole s == RoleConceptual
+        ]
+      propCounts = map snd conceptualPairs
+      gini       = giniCoefficient (map fromIntegral propCounts)
+      normH      = normalizedShannonEntropy (map fromIntegral propCounts)
 
       pairs =
         [ (s1, s2, computePairMetric gTopics s1 s2)
@@ -446,50 +559,49 @@ checkSiblingPartition ThresholdConfig {..} gTopics algo siblings =
         ]
 
       overlapDiags =
-        [ mkOverlapDiag algo s1 s2 pm
-        | (s1, s2, pm) <- pairs
+        [ mkOverlapDiag algo s2 pm
+        | (_s1, s2, pm) <- pairs
         , shouldFireOverlap algo pm
         ]
 
-      imbalanceDiags =
-        if length conceptualSibs >= 2 && sum propCounts >= 6
-          then case algo of
-                 AlgoJaccardGini | gini >= tcGiniImbalance ->
-                   [ mkImbalanceDiag algo conceptualSibs propCounts gini normH ]
-                 AlgoSortalJSD | normH <= tcShannonImbalance ->
-                   [ mkImbalanceDiag algo conceptualSibs propCounts gini normH ]
-                 _ -> []
-          else []
-  in ( overlapDiags <> imbalanceDiags
-     , [gini | length conceptualSibs >= 2]
-     , [normH | length conceptualSibs >= 2]
-     , [pm | (_, _, pm) <- pairs]
-     )
+      imbalanceDiags = case NE.nonEmpty conceptualPairs of
+        Nothing -> []
+        Just pairsNE
+          | length conceptualPairs >= 2 && sum propCounts >= 6 ->
+              case algo of
+                AlgoJaccardGini ->
+                  [ mkImbalanceDiag algo pairsNE gini normH | gini >= tcGiniImbalance ]
+                AlgoSortalJSD ->
+                  [ mkImbalanceDiag algo pairsNE gini normH | normH <= tcShannonImbalance ]
+          | otherwise -> []
+  in StructureAccum
+       { saDiags   = overlapDiags <> imbalanceDiags
+       , saGini    = [gini | length conceptualPairs >= 2]
+       , saEntropy = [normH | length conceptualPairs >= 2]
+       , saPairs   = [pm | (_s1, _s2, pm) <- pairs]
+       }
   where
     shouldFireOverlap :: StructureAlgo -> SiblingPairMetric -> Bool
-    shouldFireOverlap a SiblingPairMetric {..} =
-      case spmRelation of
-        RelHeterogeneousMoves -> False
-        -- Distinct lifecycle phases (e.g. CLI vs Update vs Uninstall) or distinct
-        -- platform fibers (CLI vs Desktop) only fail if they duplicate high-overlap
-        -- predicate-theme claims (>= 0.55 Jaccard with >= 3 shared tuples)!
-        RelDistinctLifecycle  -> spmSharedCount >= 3 && spmJaccard >= 0.55
-        RelDistinctPlatform   -> spmSharedCount >= 3 && spmJaccard >= 0.55
-        -- Conceptual coproduct peers & duplicate lifecycle headings:
-        RelCoproductPeers     -> checkPeerThreshold a spmSharedCount spmJaccard spmSimpson spmJSD
-        RelSameLifecycleRedund-> checkPeerThreshold a spmSharedCount spmJaccard spmSimpson spmJSD
+    shouldFireOverlap a SiblingPairMetric { spmRelation, spmSharedCount, spmJaccard, spmSimpson, spmJSD } =
+      case relationOverlapPolicy spmRelation of
+        OverlapExempt -> False
+        OverlapRelaxedCrossPhase minShared minJacc ->
+          spmSharedCount >= minShared && spmJaccard >= minJacc
+        OverlapStrictPeer ->
+          checkPeerThreshold a spmSharedCount spmJaccard spmSimpson spmJSD
 
     checkPeerThreshold :: StructureAlgo -> Int -> Double -> Double -> Double -> Bool
-    checkPeerThreshold AlgoJaccardGini shared jacc simpson _jsd =
-      (shared >= 2 && jacc >= tcJaccardOverlap) || (shared >= 4 && simpson >= 0.70)
-    checkPeerThreshold AlgoSortalJSD shared _jacc simpson jsd =
-      (shared >= 2 && jsd <= tcJsdOverlap) || (shared >= 4 && simpson >= 0.70 && jsd <= tcJsdOverlap + 0.10)
+    checkPeerThreshold algoChoice shared jacc simpson jsd = case algoChoice of
+      AlgoJaccardGini ->
+        (shared >= 2 && jacc >= tcJaccardOverlap) || (shared >= 4 && simpson >= 0.70)
+      AlgoSortalJSD ->
+        (shared >= 2 && jsd <= tcJsdOverlap) || (shared >= 4 && simpson >= 0.70 && jsd <= tcJsdOverlap + 0.10)
 
 subtreePropositions :: SectionNode (Maybe ([SentenceLF], Int)) -> Int
 subtreePropositions node =
   let own = case snPayload node of
-        Just (sents, _) -> sum (map countGroundedAssertions sents)
-        Nothing         -> 0
+        Just (sents, _tokCount) -> sum (map countGroundedAssertions sents)
+        Nothing                 -> 0
   in own + sum (map subtreePropositions (snChildren node))
 
 subtreeSentences :: SectionNode (Maybe ([SentenceLF], Int)) -> [SentenceLF]
@@ -501,11 +613,17 @@ countGroundedAssertions :: SentenceLF -> Int
 countGroundedAssertions sLF =
   length
     [ c
-    | c <- sentenceClauses sLF
-    , case clfInfo c of
-        InfoGenericFault _ -> False
-        _                  -> True
+    | c <- NE.toList (sentenceClauses sLF)
+    , isGroundedInfo (clfInfo c)
     ]
+  where
+    isGroundedInfo = \case
+      InfoAssertion {}        -> True
+      InfoPrecondViolation {} -> True
+      InfoSpecificFault {}    -> True
+      InfoExistentialIntro {} -> True
+      InfoAliasDefinition {}  -> True
+      InfoGenericFault {}     -> False
 
 computePairMetric
   :: Set Text
@@ -550,15 +668,15 @@ extractDomainFeatures gTopics sents =
       ]
       <> [ "ref:" <> rawName
          | e <- clauseEntities c
-         , Just rawName <- [nonGlobalEntityName gTopics e]
+         , rawName <- maybeToList (nonGlobalEntityName gTopics e)
          ]
       <> [ "claim:" <> T.toCaseFold (clfPredLemma c) <> "(" <> thName <> ")"
          | clfPredLemma c /= "fragment"
-         , Just th <- [clfTheme c]
-         , Just thName <- [nonGlobalEntityName gTopics th]
+         , th <- maybeToList (clfTheme c)
+         , thName <- maybeToList (nonGlobalEntityName gTopics th)
          ]
     | s <- sents
-    , c <- sentenceClauses s
+    , c <- NE.toList (sentenceClauses s)
     ]
 
 -- | Degeneracy-free categorical distribution over non-global domain referents
@@ -573,18 +691,25 @@ extractLexicalizedDist gTopics sents =
           ]
           <> [ "ref:" <> rawName
              | e <- clauseEntities c
-             , Just rawName <- [nonGlobalEntityName gTopics e]
+             , rawName <- maybeToList (nonGlobalEntityName gTopics e)
              ]
         | s <- sents
-        , c <- sentenceClauses s
+        , c <- NE.toList (sentenceClauses s)
         ]
-  in foldr (\k -> Map.insertWith (+) k 1.0) Map.empty keys
+  in L.foldl' (\acc k -> Map.insertWith (+) k 1.0 acc) Map.empty keys
 
 nonGlobalEntityName :: Set Text -> EntityRef -> Maybe Text
 nonGlobalEntityName gTopics ent =
   case entStatus ent of
-    Deictic _ -> Nothing
-    _ ->
+    Deictic {}         -> Nothing
+    Grounded {}        -> extractName
+    BoundAlias {}      -> extractName
+    StdPrimitive {}    -> extractName
+    UnboundMetaphor {} -> extractName
+    AutonymousCode {}  -> extractName
+    OpenTerm {}        -> extractName
+  where
+    extractName =
       let fullKey = entityCanonicalKey ent
           short   = T.toCaseFold $ snd (T.breakOnEnd ":" fullKey)
           name    = if T.null short then T.toCaseFold (entHeadLemma ent) else short
@@ -642,10 +767,9 @@ normalizedShannonEntropy xs
 mkOverlapDiag
   :: StructureAlgo
   -> SectionNode a
-  -> SectionNode a
   -> SiblingPairMetric
   -> Diagnostic
-mkOverlapDiag algo _s1 s2 SiblingPairMetric {..} =
+mkOverlapDiag algo s2 SiblingPairMetric { spmLeftTitle, spmRightTitle, spmRelation, spmSharedSample, spmJaccard, spmSimpson, spmJSD } =
   let sharedDesc =
         if null spmSharedSample
           then ""
@@ -689,15 +813,15 @@ mkOverlapDiag algo _s1 s2 SiblingPairMetric {..} =
 
 mkImbalanceDiag
   :: StructureAlgo
-  -> [SectionNode a]
-  -> [Int]
+  -> NonEmpty (SectionNode a, Int)
   -> Double
   -> Double
   -> Diagnostic
-mkImbalanceDiag algo sibs counts gini normH =
-  let summaryPairs = T.intercalate ", "
+mkImbalanceDiag algo sibCounts gini normH =
+  let firstSib = fst (NE.head sibCounts)
+      summaryPairs = T.intercalate ", "
         [ "\"" <> snTitle s <> "\": " <> T.pack (show c) <> " props"
-        | (s, c) <- zip sibs counts
+        | (s, c) <- NE.toList sibCounts
         ]
       algoName = case algo of
         AlgoJaccardGini -> "Conceptual-Peer Gini Skew (T-BalancedSum)"
@@ -705,7 +829,7 @@ mkImbalanceDiag algo sibs counts gini normH =
   in Diagnostic
        { diagCode = E502_SiblingImbalance
        , diagSeverity = SevWarning
-       , diagSpan = case sibs of (s : _) -> snTitleSpan s; [] -> dummySpan "<doc>"
+       , diagSpan = snTitleSpan firstSib
        , diagHeadline =
            "Propositional imbalance across conceptual sibling sections (Gini = "
            <> fmtDbl gini <> ", H_norm = " <> fmtDbl normH <> ")"
@@ -718,6 +842,10 @@ mkImbalanceDiag algo sibs counts gini normH =
 
 fmtDbl :: Double -> Text
 fmtDbl x =
-  let n = round (x * 100) :: Int
-  in T.pack (show (n `div` 100)) <> "."
-     <> T.justifyRight 2 '0' (T.pack (show (abs n `mod` 100)))
+  let n    = round (x * 100) :: Int
+      sign = if n < 0 then "-" else ""
+      mag  = abs n
+  in sign
+       <> T.pack (show (mag `quot` 100))
+       <> "."
+       <> T.justifyRight 2 '0' (T.pack (show (mag `rem` 100)))

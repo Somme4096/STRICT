@@ -1,17 +1,26 @@
+{-# LANGUAGE NamedFieldPuns #-}
+
 -- | Unified allowlist/denylist configuration, section-aware TOML manifest
 -- parser (`strict.toml`), rule-policy resolution, glob matching, and
 -- starter configuration scaffolding.
 module Strict.Config
   ( LintLevel (..)
   , renderLintLevel
+  , LintLevelParseError (..)
+  , renderLintLevelParseError
   , parseLintLevel
   , RuleProfile (..)
   , renderRuleProfile
+  , RuleProfileParseError (..)
+  , renderRuleProfileParseError
   , parseRuleProfile
   , LintLevelOverride (..)
+  , RuleSelection (..)
+  , RuleAction (..)
   , RulePolicy (..)
   , defaultRulePolicy
   , effectiveLintLevel
+  , effectiveRuleAction
   , isRuleForbidden
   , applyRulePolicy
   , mergeRuleCLI
@@ -28,24 +37,46 @@ module Strict.Config
   , defaultThresholdConfig
   , StrictConfig (..)
   , defaultStrictConfig
+  , TomlSection (..)
+  , renderTomlSection
+  , ConfigErrorReason (..)
+  , ConfigParseError (..)
+  , renderConfigParseError
+  , EscapeState (..)
+  , TomlQuoteState (..)
+  , stepTomlQuoteState
+  , StmtCollectState (..)
+  , stripCommentOutsideQuotes
   , parseStrictConfig
   , matchGlob
+  , DiscoveryError (..)
+  , renderDiscoveryError
   , discoverTargetFiles
   , scaffoldStrictToml
   ) where
 
-import Control.Monad (forM)
+import Control.Exception (IOException, displayException, try)
 import Data.Char (isAlphaNum, isSpace)
 import Data.List (sort)
+import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (mapMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
+import Strict.Semantics.Sort
+  ( OntoSort (..)
+  , SortParseError (..)
+  , parseOntoSort
+  , renderSortParseError
+  )
 import Strict.Types.Span
 import System.Directory
-  ( doesDirectoryExist
+  ( canonicalizePath
+  , doesDirectoryExist
   , doesFileExist
   , listDirectory
   )
@@ -67,15 +98,32 @@ renderLintLevel = \case
   LevelDeny   -> "deny"
   LevelForbid -> "forbid"
 
-parseLintLevel :: Text -> Either Text LintLevel
-parseLintLevel raw = case T.toCaseFold (T.strip raw) of
-  "allow"  -> Right LevelAllow
-  "off"    -> Right LevelAllow
-  "warn"   -> Right LevelWarn
-  "deny"   -> Right LevelDeny
-  "error"  -> Right LevelDeny
-  "forbid" -> Right LevelForbid
-  other    -> Left ("Unknown lint level: \"" <> other <> "\" (expected allow|warn|deny|forbid)")
+-- | Validation failure when parsing a 'LintLevel'.
+data LintLevelParseError = UnknownLintLevel !Text
+  deriving stock (Eq, Show)
+
+-- | Render a 'LintLevelParseError' into human-readable text.
+renderLintLevelParseError :: LintLevelParseError -> Text
+renderLintLevelParseError = \case
+  UnknownLintLevel raw ->
+    "Unknown lint level: \"" <> raw <> "\" (expected allow|warn|deny|forbid)"
+
+lintLevelMap :: Map Text LintLevel
+lintLevelMap = Map.fromList
+  [ ("allow", LevelAllow)
+  , ("off", LevelAllow)
+  , ("warn", LevelWarn)
+  , ("deny", LevelDeny)
+  , ("error", LevelDeny)
+  , ("forbid", LevelForbid)
+  ]
+
+parseLintLevel :: Text -> Either LintLevelParseError LintLevel
+parseLintLevel raw =
+  let stripped = T.strip raw
+  in case Map.lookup (T.toCaseFold stripped) lintLevelMap of
+       Just lvl -> Right lvl
+       Nothing  -> Left (UnknownLintLevel stripped)
 
 -- | Baseline rule profile determining default enforcement across stability tiers.
 data RuleProfile
@@ -90,12 +138,28 @@ renderRuleProfile = \case
   ProfileStandard -> "standard"
   ProfileRelaxed  -> "relaxed"
 
-parseRuleProfile :: Text -> Either Text RuleProfile
-parseRuleProfile raw = case T.toCaseFold (T.strip raw) of
-  "strict"   -> Right ProfileStrict
-  "standard" -> Right ProfileStandard
-  "relaxed"  -> Right ProfileRelaxed
-  other      -> Left ("Unknown rule profile: \"" <> other <> "\" (expected strict|standard|relaxed)")
+-- | Validation failure when parsing a 'RuleProfile'.
+data RuleProfileParseError = UnknownRuleProfile !Text
+  deriving stock (Eq, Show)
+
+-- | Render a 'RuleProfileParseError' into human-readable text.
+renderRuleProfileParseError :: RuleProfileParseError -> Text
+renderRuleProfileParseError = \case
+  UnknownRuleProfile raw ->
+    "Unknown rule profile: \"" <> raw <> "\" (expected strict|standard|relaxed)"
+
+ruleProfileMap :: Map Text RuleProfile
+ruleProfileMap = Map.fromList
+  [ (T.toCaseFold (renderRuleProfile p), p)
+  | p <- [minBound .. maxBound]
+  ]
+
+parseRuleProfile :: Text -> Either RuleProfileParseError RuleProfile
+parseRuleProfile raw =
+  let stripped = T.strip raw
+  in case Map.lookup (T.toCaseFold stripped) ruleProfileMap of
+       Just prof -> Right prof
+       Nothing   -> Left (UnknownRuleProfile stripped)
 
 data LintLevelOverride = LintLevelOverride
   { lloSelector :: !Text
@@ -103,11 +167,23 @@ data LintLevelOverride = LintLevelOverride
   }
   deriving stock (Eq, Show)
 
+-- | Allowlist filter state for active lint rules.
+data RuleSelection
+  = SelectAll
+  | SelectOnly !(Set LintCode)
+  deriving stock (Eq, Show)
+
+-- | Concrete emission action determined for a rule under 'RulePolicy'.
+data RuleAction
+  = SuppressRule
+  | EmitWithSeverity !Severity
+  deriving stock (Eq, Show)
+
 -- | Rule-level allowlist/denylist policy.
 data RulePolicy = RulePolicy
   { rpProfile      :: !RuleProfile
-  , rpSelect       :: !(Maybe (Set LintCode))
-    -- ^ Allowlist-only mode: if Just s, rules not in s become LevelAllow unless forbidden
+  , rpSelect       :: !RuleSelection
+    -- ^ Allowlist-only mode: if 'SelectOnly s', rules not in s become LevelAllow unless forbidden
   , rpLevels       :: !(Map LintCode LintLevel)
   , rpDenyWarnings :: !Bool
   }
@@ -116,7 +192,7 @@ data RulePolicy = RulePolicy
 defaultRulePolicy :: RulePolicy
 defaultRulePolicy = RulePolicy
   { rpProfile      = ProfileStandard
-  , rpSelect       = Nothing
+  , rpSelect       = SelectAll
   , rpLevels       = Map.empty
   , rpDenyWarnings = False
   }
@@ -125,45 +201,91 @@ defaultRulePolicy = RulePolicy
 -- rule cannot be downgraded by a weaker subsequent level).
 setRuleLevel :: LintCode -> LintLevel -> Map LintCode LintLevel -> Map LintCode LintLevel
 setRuleLevel =
-  Map.insertWith (\new old -> if old == LevelForbid then LevelForbid else new)
+  Map.insertWith $ \new old -> case old of
+    LevelForbid -> LevelForbid
+    LevelAllow  -> new
+    LevelWarn   -> new
+    LevelDeny   -> new
 
 -- | Compute effective enforcement level for a rule under 'RulePolicy'.
 effectiveLintLevel :: RulePolicy -> LintCode -> LintLevel
-effectiveLintLevel RulePolicy {..} code
-  | Map.lookup code rpLevels == Just LevelForbid = LevelForbid
-  | Just sel <- rpSelect, code `Set.notMember` sel = LevelAllow
-  | Just lvl <- Map.lookup code rpLevels =
-      if rpDenyWarnings && lvl == LevelWarn then LevelDeny else lvl
-  | otherwise =
-      let base = case (rpProfile, lintStability code, lintDefaultSeverity code) of
-            (ProfileRelaxed, StabilityHeuristic, _) -> LevelAllow
-            (ProfileStrict,  StabilityStandard,  _) -> LevelDeny
-            (_, _, SevError)                        -> LevelDeny
-            (_, _, SevWarning)                      -> LevelWarn
-            (_, _, SevInfo)                         -> LevelWarn
-      in if rpDenyWarnings && base == LevelWarn then LevelDeny else base
+effectiveLintLevel RulePolicy { rpProfile, rpSelect, rpLevels, rpDenyWarnings } code =
+  let mExplicit = Map.lookup code rpLevels
+      selected = case rpSelect of
+        SelectAll       -> True
+        SelectOnly keep -> Set.member code keep
+      promoteWarn lvl = case lvl of
+        LevelWarn
+          | rpDenyWarnings -> LevelDeny
+          | otherwise      -> LevelWarn
+        LevelAllow  -> LevelAllow
+        LevelDeny   -> LevelDeny
+        LevelForbid -> LevelForbid
+  in case mExplicit of
+       Just LevelForbid -> LevelForbid
+       Just explicitLvl ->
+         if selected
+           then promoteWarn explicitLvl
+           else LevelAllow
+       Nothing ->
+         if not selected
+           then LevelAllow
+           else
+             let base = case (rpProfile, lintStability code, lintDefaultSeverity code) of
+                   (ProfileRelaxed,  StabilityHeuristic, SevError)   -> LevelAllow
+                   (ProfileRelaxed,  StabilityHeuristic, SevWarning) -> LevelAllow
+                   (ProfileRelaxed,  StabilityHeuristic, SevInfo)    -> LevelAllow
+                   (ProfileRelaxed,  StabilityCore,      SevError)   -> LevelDeny
+                   (ProfileRelaxed,  StabilityCore,      SevWarning) -> LevelWarn
+                   (ProfileRelaxed,  StabilityCore,      SevInfo)    -> LevelWarn
+                   (ProfileRelaxed,  StabilityStandard,  SevError)   -> LevelDeny
+                   (ProfileRelaxed,  StabilityStandard,  SevWarning) -> LevelWarn
+                   (ProfileRelaxed,  StabilityStandard,  SevInfo)    -> LevelWarn
+                   (ProfileStandard, StabilityCore,      SevError)   -> LevelDeny
+                   (ProfileStandard, StabilityCore,      SevWarning) -> LevelWarn
+                   (ProfileStandard, StabilityCore,      SevInfo)    -> LevelWarn
+                   (ProfileStandard, StabilityStandard,  SevError)   -> LevelDeny
+                   (ProfileStandard, StabilityStandard,  SevWarning) -> LevelWarn
+                   (ProfileStandard, StabilityStandard,  SevInfo)    -> LevelWarn
+                   (ProfileStandard, StabilityHeuristic, SevError)   -> LevelDeny
+                   (ProfileStandard, StabilityHeuristic, SevWarning) -> LevelWarn
+                   (ProfileStandard, StabilityHeuristic, SevInfo)    -> LevelWarn
+                   (ProfileStrict,   StabilityStandard,  SevError)   -> LevelDeny
+                   (ProfileStrict,   StabilityStandard,  SevWarning) -> LevelDeny
+                   (ProfileStrict,   StabilityStandard,  SevInfo)    -> LevelDeny
+                   (ProfileStrict,   StabilityCore,      SevError)   -> LevelDeny
+                   (ProfileStrict,   StabilityCore,      SevWarning) -> LevelWarn
+                   (ProfileStrict,   StabilityCore,      SevInfo)    -> LevelWarn
+                   (ProfileStrict,   StabilityHeuristic, SevError)   -> LevelDeny
+                   (ProfileStrict,   StabilityHeuristic, SevWarning) -> LevelWarn
+                   (ProfileStrict,   StabilityHeuristic, SevInfo)    -> LevelWarn
+             in promoteWarn base
+
+-- | Determine whether a rule should be suppressed or emitted with an adjusted 'Severity'.
+effectiveRuleAction :: RulePolicy -> LintCode -> RuleAction
+effectiveRuleAction rp code = case effectiveLintLevel rp code of
+  LevelAllow  -> SuppressRule
+  LevelWarn   -> EmitWithSeverity SevWarning
+  LevelDeny   -> EmitWithSeverity SevError
+  LevelForbid -> EmitWithSeverity SevError
 
 isRuleForbidden :: RulePolicy -> LintCode -> Bool
 isRuleForbidden rp code = effectiveLintLevel rp code == LevelForbid
 
 -- | Apply rule severity filtering and promotion/demotion to diagnostics.
 applyRulePolicy :: RulePolicy -> [Diagnostic] -> [Diagnostic]
-applyRulePolicy rp diags =
-  [ case effectiveLintLevel rp (diagCode d) of
-      LevelWarn   -> d { diagSeverity = SevWarning }
-      LevelDeny   -> d { diagSeverity = SevError }
-      LevelForbid -> d { diagSeverity = SevError }
-      LevelAllow  -> d
-  | d <- diags
-  , effectiveLintLevel rp (diagCode d) /= LevelAllow
-  ]
+applyRulePolicy rp = mapMaybe applyOne
+  where
+    applyOne d = case effectiveRuleAction rp (diagCode d) of
+      SuppressRule         -> Nothing
+      EmitWithSeverity sev -> Just (d { diagSeverity = sev })
 
 -- | Merge ordered CLI rule overrides onto an existing 'RulePolicy'.
-mergeRuleCLI :: [LintLevelOverride] -> RulePolicy -> Either Text RulePolicy
+mergeRuleCLI :: [LintLevelOverride] -> RulePolicy -> Either LintSelectorError RulePolicy
 mergeRuleCLI [] rp = Right rp
-mergeRuleCLI (LintLevelOverride sel lvl : rest) rp = do
-  codes <- parseLintSelector sel
-  let levels' = foldr (`setRuleLevel` lvl) (rpLevels rp) codes
+mergeRuleCLI (LintLevelOverride { lloSelector, lloLevel } : rest) rp = do
+  codesNE <- parseLintSelector lloSelector
+  let levels' = foldr (`setRuleLevel` lloLevel) (rpLevels rp) (NE.toList codesNE)
   mergeRuleCLI rest (rp { rpLevels = levels' })
 
 -- | Lexical allowlists and denylists customizing metaphors, modifiers, idioms,
@@ -265,7 +387,7 @@ defaultThresholdConfig = ThresholdConfig
 
 -- | Complete project configuration parsed from `strict.toml` and overlaid by CLI flags.
 data StrictConfig = StrictConfig
-  { scTerms      :: ![(Text, Text)]
+  { scTerms      :: ![(Text, OntoSort)]
   , scRules      :: !RulePolicy
   , scLexicon    :: !LexiconPolicy
   , scFiles      :: !FilePolicy
@@ -288,351 +410,625 @@ defaultStrictConfig = StrictConfig
   , scSourcePath = Nothing
   }
 
+-- | Known top-level TOML sections in `strict.toml`.
+data TomlSection
+  = SecTerms
+  | SecRules
+  | SecLexicon
+  | SecFiles
+  | SecHarvest
+  | SecSections
+  | SecThresholds
+  deriving stock (Eq, Ord, Enum, Bounded, Show)
+
+-- | Render a 'TomlSection' to its canonical TOML header name.
+renderTomlSection :: TomlSection -> Text
+renderTomlSection = \case
+  SecTerms      -> "terms"
+  SecRules      -> "rules"
+  SecLexicon    -> "lexicon"
+  SecFiles      -> "files"
+  SecHarvest    -> "harvest"
+  SecSections   -> "sections"
+  SecThresholds -> "thresholds"
+
+tomlSectionMap :: Map Text TomlSection
+tomlSectionMap = Map.fromList
+  [ (renderTomlSection sec, sec)
+  | sec <- [minBound .. maxBound]
+  ]
+
+-- | Specific structural, lexical, or schema error inside `strict.toml`.
+data ConfigErrorReason
+  = ErrUnknownSection !Text
+  | ErrMalformedSectionHeader
+  | ErrUnterminatedArray !Text
+  | ErrUnterminatedQuote
+  | ErrMissingEquals !Text
+  | ErrEmptyKey
+  | ErrEmptyValue !Text
+  | ErrUnknownKey !TomlSection !Text
+  | ErrInvalidBool !Text
+  | ErrInvalidInt !Text
+  | ErrInvalidDouble !Text
+  | ErrOutOfRange !Text !Text
+  | ErrExpectedString !Text
+  | ErrExpectedArray !Text
+  | ErrMalformedIdiom !Text
+  | ErrLintSelector !LintSelectorError
+  | ErrLintLevel !LintLevelParseError
+  | ErrRuleProfile !RuleProfileParseError
+  | ErrUnknownSort !SortParseError
+  deriving stock (Eq, Show)
+
+-- | Located parse error for `strict.toml`.
+data ConfigParseError = ConfigParseError
+  { cpeFile   :: !FilePath
+  , cpeLine   :: !Int
+  , cpeReason :: !ConfigErrorReason
+  }
+  deriving stock (Eq, Show)
+
+-- | Render a 'ConfigParseError' into human-readable text.
+renderConfigParseError :: ConfigParseError -> Text
+renderConfigParseError ConfigParseError { cpeFile, cpeLine, cpeReason } =
+  T.pack cpeFile <> ":" <> T.pack (show cpeLine) <> ": " <> renderReason cpeReason
+  where
+    renderReason = \case
+      ErrUnknownSection sec ->
+        "Unknown [section] \"" <> sec <> "\""
+      ErrMalformedSectionHeader ->
+        "Malformed section header (missing closing ']')"
+      ErrUnterminatedArray txt ->
+        "Unterminated array starting on line " <> T.pack (show cpeLine) <> ": " <> txt
+      ErrUnterminatedQuote ->
+        "Unterminated quote in TOML value"
+      ErrMissingEquals stmt ->
+        "Expected `key = value`, got: " <> stmt
+      ErrEmptyKey ->
+        "Empty TOML key"
+      ErrEmptyValue k ->
+        "Empty value for key \"" <> k <> "\""
+      ErrUnknownKey sec k ->
+        "Unknown key in [" <> renderTomlSection sec <> "]: \"" <> k <> "\""
+      ErrInvalidBool raw ->
+        "Expected boolean true/false, got: " <> raw
+      ErrInvalidInt raw ->
+        "Expected integer, got: " <> raw
+      ErrInvalidDouble raw ->
+        "Expected number, got: " <> raw
+      ErrOutOfRange nm constraint ->
+        nm <> " " <> constraint
+      ErrExpectedString raw ->
+        "Expected quoted string, got: " <> raw
+      ErrExpectedArray raw ->
+        "Expected array [...], got: " <> raw
+      ErrMalformedIdiom txt ->
+        "allow_idioms entries must be \"<modifier> <head>\", got: \"" <> txt <> "\""
+      ErrLintSelector selErr ->
+        renderLintSelectorError selErr
+      ErrLintLevel lvlErr ->
+        renderLintLevelParseError lvlErr
+      ErrRuleProfile profErr ->
+        renderRuleProfileParseError profErr
+      ErrUnknownSort sortErr ->
+        renderSortParseError sortErr
+
+-- | Backslash escape state inside a TOML double-quoted string.
+data EscapeState
+  = Unescaped
+  | Escaped
+  deriving stock (Eq, Show)
+
+-- | Quote/escape lexer state for TOML line scanning.
+data TomlQuoteState
+  = OutsideQuotes
+  | InSingleQuote
+  | InDoubleQuote !EscapeState
+  deriving stock (Eq, Show)
+
+-- | Deterministic transition function for 'TomlQuoteState'.
+stepTomlQuoteState :: TomlQuoteState -> Char -> TomlQuoteState
+stepTomlQuoteState st c = case st of
+  OutsideQuotes
+    | c == '"'  -> InDoubleQuote Unescaped
+    | c == '\'' -> InSingleQuote
+    | otherwise -> OutsideQuotes
+  InSingleQuote
+    | c == '\'' -> OutsideQuotes
+    | otherwise -> InSingleQuote
+  InDoubleQuote Escaped ->
+    InDoubleQuote Unescaped
+  InDoubleQuote Unescaped
+    | c == '\\' -> InDoubleQuote Escaped
+    | c == '"'  -> OutsideQuotes
+    | otherwise -> InDoubleQuote Unescaped
+
+-- | Statement accumulation phase for multi-line TOML arrays.
+data StmtCollectState
+  = ScanNewStmt
+  | AccumulatingArray !Int !(NonEmpty Text)
+  deriving stock (Eq, Show)
+
+data ScanStep acc done
+  = ScanContinue !acc
+  | ScanStop !done
+  deriving stock (Eq, Show)
+
+data EqBreakResult
+  = EqFound !Text !Text
+  | NoEqFound
+  | EqUnclosedQuote
+  deriving stock (Eq, Show)
+
+scanWithQuoteState
+  :: (acc -> Char -> ScanStep acc done)
+  -> (acc -> Char -> acc)
+  -> (acc -> TomlQuoteState -> Either ConfigErrorReason done)
+  -> acc
+  -> Text
+  -> Either ConfigErrorReason done
+scanWithQuoteState onOutside onInside onEol initAcc =
+  go OutsideQuotes initAcc . T.unpack
+  where
+    go st acc [] = onEol acc st
+    go st acc (c : cs) = case st of
+      OutsideQuotes -> case onOutside acc c of
+        ScanStop done     -> Right done
+        ScanContinue acc' -> go (stepTomlQuoteState st c) acc' cs
+      InSingleQuote ->
+        go (stepTomlQuoteState st c) (onInside acc c) cs
+      InDoubleQuote {} ->
+        go (stepTomlQuoteState st c) (onInside acc c) cs
+
+data RuleConfigKey
+  = RKProfile
+  | RKDenyWarnings
+  | RKSelect
+  | RKAllow
+  | RKWarn
+  | RKDeny
+  | RKForbid
+  deriving stock (Eq, Ord, Show)
+
+ruleConfigKeyMap :: Map Text RuleConfigKey
+ruleConfigKeyMap = Map.fromList
+  [ ("profile",       RKProfile)
+  , ("deny_warnings", RKDenyWarnings)
+  , ("select",        RKSelect)
+  , ("allow",         RKAllow)
+  , ("warn",          RKWarn)
+  , ("deny",          RKDeny)
+  , ("forbid",        RKForbid)
+  ]
+
 -- | Section-aware TOML parser supporting `[terms]`, `[rules]`, `[lexicon]`,
 -- `[files]`, `[harvest]`, `[sections]`, and `[thresholds]`, quoted `#`, and
 -- multi-line string arrays. Fails loudly on schema/type/selector typos.
-parseStrictConfig :: FilePath -> Text -> Either Text StrictConfig
+parseStrictConfig :: FilePath -> Text -> Either ConfigParseError StrictConfig
 parseStrictConfig fp content = do
   let numbered = zip [1 :: Int ..] (T.lines content)
   stmts <- collectStatements numbered
-  foldMStatements (defaultStrictConfig { scSourcePath = Just fp }) "terms" stmts
+  foldMStatements (defaultStrictConfig { scSourcePath = Just fp }) SecTerms stmts
   where
-    foldMStatements :: StrictConfig -> Text -> [(Int, Text)] -> Either Text StrictConfig
-    foldMStatements cfg _ [] = Right cfg
-    foldMStatements cfg curSec ((ln, stmt) : rest)
-      | "[" `T.isPrefixOf` stmt =
-          if "]" `T.isSuffixOf` stmt
-            then
-              let sec = T.toCaseFold (T.strip (T.drop 1 (T.dropEnd 1 stmt)))
-              in if sec `elem` ["terms", "rules", "lexicon", "files", "harvest", "sections", "thresholds"]
-                   then foldMStatements cfg sec rest
-                   else Left (errAt ln ("Unknown [section] \"" <> sec <> "\""))
-            else Left (errAt ln "Malformed section header (missing closing ']')")
-      | otherwise = do
-          (rawKey, rawVal) <- splitKeyVal ln stmt
-          cfg' <- applyKeyVal ln curSec rawKey rawVal cfg
-          foldMStatements cfg' curSec rest
+    mkErr :: Int -> ConfigErrorReason -> ConfigParseError
+    mkErr ln reason = ConfigParseError
+      { cpeFile   = fp
+      , cpeLine   = ln
+      , cpeReason = reason
+      }
 
-    errAt :: Int -> Text -> Text
-    errAt ln msg = T.pack fp <> ":" <> T.pack (show ln) <> ": " <> msg
+    liftReason :: Int -> Either ConfigErrorReason a -> Either ConfigParseError a
+    liftReason ln = either (Left . mkErr ln) Right
 
-    collectStatements :: [(Int, Text)] -> Either Text [(Int, Text)]
-    collectStatements [] = Right []
-    collectStatements ((ln, rawLine) : rest) =
-      let line = T.strip (stripCommentOutsideQuotes rawLine)
-      in if T.null line
-           then collectStatements rest
-           else if needsArrayContinuation line
-             then gatherArray ln [line] rest
-             else ((ln, line) :) <$> collectStatements rest
+    foldMStatements
+      :: StrictConfig
+      -> TomlSection
+      -> [(Int, Text)]
+      -> Either ConfigParseError StrictConfig
+    foldMStatements cfg curSec stmts = case stmts of
+      [] -> Right cfg
+      ((ln, stmt) : rest)
+        | "[" `T.isPrefixOf` stmt ->
+            if "]" `T.isSuffixOf` stmt
+              then
+                let secTxt = T.toCaseFold (T.strip (T.drop 1 (T.dropEnd 1 stmt)))
+                in case Map.lookup secTxt tomlSectionMap of
+                     Just sec -> foldMStatements cfg sec rest
+                     Nothing  -> Left (mkErr ln (ErrUnknownSection secTxt))
+              else Left (mkErr ln ErrMalformedSectionHeader)
+        | otherwise -> do
+            (rawKey, rawVal) <- splitKeyVal ln stmt
+            cfg' <- applyKeyVal ln curSec rawKey rawVal cfg
+            foldMStatements cfg' curSec rest
 
-    gatherArray :: Int -> [Text] -> [(Int, Text)] -> Either Text [(Int, Text)]
-    gatherArray startLn acc [] =
-      Left (errAt startLn ("Unterminated array starting on line " <> T.pack (show startLn) <> ": " <> T.unwords (reverse acc)))
-    gatherArray startLn acc ((_, rawLine) : rest) =
-      let line  = T.strip (stripCommentOutsideQuotes rawLine)
-          acc'  = if T.null line then acc else line : acc
-          joined = T.unwords (reverse acc')
-      in if arrayBalanced joined
-           then ((startLn, joined) :) <$> collectStatements rest
-           else gatherArray startLn acc' rest
+    collectStatements :: [(Int, Text)] -> Either ConfigParseError [(Int, Text)]
+    collectStatements = go ScanNewStmt
+      where
+        go :: StmtCollectState -> [(Int, Text)] -> Either ConfigParseError [(Int, Text)]
+        go ScanNewStmt [] = Right []
+        go (AccumulatingArray startLn accNE) [] =
+          Left (mkErr startLn (ErrUnterminatedArray (T.unwords (reverse (NE.toList accNE)))))
+        go ScanNewStmt ((ln, rawLine) : rest) =
+          let line = T.strip (stripCommentOutsideQuotes rawLine)
+          in if T.null line
+               then go ScanNewStmt rest
+               else do
+                 needsCont <- needsArrayContinuation ln line
+                 if needsCont
+                   then go (AccumulatingArray ln (line :| [])) rest
+                   else ((ln, line) :) <$> go ScanNewStmt rest
+        go (AccumulatingArray startLn accNE) ((ln, rawLine) : rest) =
+          let line = T.strip (stripCommentOutsideQuotes rawLine)
+          in if T.null line
+               then go (AccumulatingArray startLn accNE) rest
+               else do
+                 let accNE' = NE.cons line accNE
+                     joined = T.unwords (reverse (NE.toList accNE'))
+                 depth <- liftReason ln (bracketBalance joined)
+                 if depth <= 0
+                   then ((startLn, joined) :) <$> go ScanNewStmt rest
+                   else go (AccumulatingArray startLn accNE') rest
 
-    needsArrayContinuation :: Text -> Bool
-    needsArrayContinuation s =
-      case T.breakOn "=" s of
-        (_, eqRest) | not (T.null eqRest) ->
-          let rhs = T.strip (T.drop 1 eqRest)
-          in "[" `T.isPrefixOf` rhs && not (arrayBalanced rhs)
-        _ -> False
+    needsArrayContinuation :: Int -> Text -> Either ConfigParseError Bool
+    needsArrayContinuation ln s = case breakEqOutsideQuotes s of
+      NoEqFound       -> Right False
+      EqUnclosedQuote -> Left (mkErr ln ErrUnterminatedQuote)
+      EqFound _lhs rawRhs ->
+        let rhs = T.strip rawRhs
+        in if "[" `T.isPrefixOf` rhs
+             then do
+               bal <- liftReason ln (arrayBalanced rhs)
+               pure (not bal)
+             else Right False
 
-    arrayBalanced :: Text -> Bool
-    arrayBalanced t = countBrackets False Nothing 0 (T.unpack t) == 0
+    arrayBalanced :: Text -> Either ConfigErrorReason Bool
+    arrayBalanced t = (<= 0) <$> bracketBalance t
 
-    countBrackets :: Bool -> Maybe Char -> Int -> String -> Int
-    countBrackets _ _ depth [] = depth
-    countBrackets esc (Just q) depth (c : cs)
-      | esc       = countBrackets False (Just q) depth cs
-      | c == '\\' && q == '"' = countBrackets True (Just q) depth cs
-      | c == q    = countBrackets False Nothing depth cs
-      | otherwise = countBrackets False (Just q) depth cs
-    countBrackets _ Nothing depth (c : cs)
-      | c == '"' || c == '\'' = countBrackets False (Just c) depth cs
-      | c == '['  = countBrackets False Nothing (depth + 1) cs
-      | c == ']'  = countBrackets False Nothing (depth - 1) cs
-      | otherwise = countBrackets False Nothing depth cs
+    bracketBalance :: Text -> Either ConfigErrorReason Int
+    bracketBalance =
+      scanWithQuoteState
+        (\depth c ->
+          if c == '['
+            then ScanContinue (depth + 1)
+            else if c == ']'
+              then ScanContinue (depth - 1)
+              else ScanContinue depth)
+        const
+        (\depth st -> case st of
+          OutsideQuotes    -> Right depth
+          InSingleQuote    -> Left ErrUnterminatedQuote
+          InDoubleQuote {} -> Left ErrUnterminatedQuote)
+        0
 
-    splitKeyVal :: Int -> Text -> Either Text (Text, Text)
-    splitKeyVal ln stmt =
-      case breakEqOutsideQuotes (T.unpack stmt) of
-        Nothing -> Left (errAt ln ("Expected `key = value`, got: " <> stmt))
-        Just (kRaw, vRaw) -> do
-          k <- parseTomlKey ln (T.pack kRaw)
-          let v = T.strip (T.pack vRaw)
-          if T.null v
-            then Left (errAt ln ("Empty value for key \"" <> k <> "\""))
-            else Right (k, v)
+    splitKeyVal :: Int -> Text -> Either ConfigParseError (Text, Text)
+    splitKeyVal ln stmt = case breakEqOutsideQuotes stmt of
+      NoEqFound       -> Left (mkErr ln (ErrMissingEquals stmt))
+      EqUnclosedQuote -> Left (mkErr ln ErrUnterminatedQuote)
+      EqFound kRaw vRaw -> do
+        k <- parseTomlKey ln kRaw
+        let v = T.strip vRaw
+        if T.null v
+          then Left (mkErr ln (ErrEmptyValue k))
+          else Right (k, v)
 
-    parseTomlKey :: Int -> Text -> Either Text Text
+    parseTomlKey :: Int -> Text -> Either ConfigParseError Text
     parseTomlKey ln rawK =
       let k = T.strip rawK
-      in if ("\"" `T.isPrefixOf` k && "\"" `T.isSuffixOf` k) || ("'" `T.isPrefixOf` k && "'" `T.isSuffixOf` k)
-           then parseScalarString ln k
-           else if T.null k
-             then Left (errAt ln "Empty TOML key")
-             else Right k
+      in case T.uncons k of
+           Nothing -> Left (mkErr ln ErrEmptyKey)
+           Just pair ->
+             let firstChar = fst pair
+             in if firstChar == '"' || firstChar == '\''
+                  then do
+                    decoded <- parseScalarString ln k
+                    if T.null (T.strip decoded)
+                      then Left (mkErr ln ErrEmptyKey)
+                      else Right decoded
+                  else Right k
 
-    applyKeyVal :: Int -> Text -> Text -> Text -> StrictConfig -> Either Text StrictConfig
+    applyKeyVal
+      :: Int
+      -> TomlSection
+      -> Text
+      -> Text
+      -> StrictConfig
+      -> Either ConfigParseError StrictConfig
     applyKeyVal ln sec key val cfg = case sec of
-      "terms" -> do
-        sortVal <- parseScalarString ln val
-        Right $ cfg { scTerms = scTerms cfg <> [(key, sortVal)] }
+      SecTerms -> do
+        sortRaw <- parseScalarString ln val
+        srt <- either (Left . mkErr ln . ErrUnknownSort) Right (parseOntoSort sortRaw)
+        Right (cfg { scTerms = scTerms cfg <> [(key, srt)] })
+      SecRules      -> applyRuleKV ln key val cfg
+      SecLexicon    -> applyLexiconKV ln key val cfg
+      SecFiles      -> applyFilesKV ln key val cfg
+      SecHarvest    -> applyHarvestKV ln key val cfg
+      SecSections   -> applySectionsKV ln key val cfg
+      SecThresholds -> applyThresholdsKV ln key val cfg
 
-      "rules" -> applyRuleKV ln key val cfg
-      "lexicon" -> applyLexiconKV ln key val cfg
-      "files" -> applyFilesKV ln key val cfg
-      "harvest" -> applyHarvestKV ln key val cfg
-      "sections" -> applySectionsKV ln key val cfg
-      "thresholds" -> applyThresholdsKV ln key val cfg
-      other -> Left (errAt ln ("Unsupported section: " <> other))
-
-    applyRuleKV :: Int -> Text -> Text -> StrictConfig -> Either Text StrictConfig
+    applyRuleKV :: Int -> Text -> Text -> StrictConfig -> Either ConfigParseError StrictConfig
     applyRuleKV ln key val cfg =
       let rp = scRules cfg
           kLow = T.toCaseFold key
           applyGroupLevel lvl = do
             xs <- parseStringArray ln val
-            codes <- concat <$> mapM (prefixErr ln . parseLintSelector) xs
-            let levels' = foldr (`setRuleLevel` lvl) (rpLevels rp) codes
-            Right $ cfg { scRules = rp { rpLevels = levels' } }
-      in case kLow of
-           "profile" -> do
-             s <- parseScalarString ln val
-             p <- prefixErr ln (parseRuleProfile s)
-             Right $ cfg { scRules = rp { rpProfile = p } }
-           "deny_warnings" -> do
-             b <- parseTomlBool ln val
-             Right $ cfg { scRules = rp { rpDenyWarnings = b } }
-           "select" -> do
-             xs <- parseStringArray ln val
-             codes <- concat <$> mapM (prefixErr ln . parseLintSelector) xs
-             Right $ cfg { scRules = rp { rpSelect = Just (Set.fromList codes) } }
-           "allow" -> applyGroupLevel LevelAllow
-           "warn" -> applyGroupLevel LevelWarn
-           "deny" -> applyGroupLevel LevelDeny
-           "forbid" -> applyGroupLevel LevelForbid
-           _ -> do
-             lvlRaw <- parseScalarString ln val
-             lvl    <- prefixErr ln (parseLintLevel lvlRaw)
-             codes  <- prefixErr ln (parseLintSelector key)
-             let levels' = foldr (`setRuleLevel` lvl) (rpLevels rp) codes
-             Right $ cfg { scRules = rp { rpLevels = levels' } }
+            codeLists <- mapM (either (Left . mkErr ln . ErrLintSelector) (Right . NE.toList) . parseLintSelector) xs
+            let levels' = foldr (`setRuleLevel` lvl) (rpLevels rp) (concat codeLists)
+            Right (cfg { scRules = rp { rpLevels = levels' } })
+      in case Map.lookup kLow ruleConfigKeyMap of
+           Just rk -> case rk of
+             RKProfile -> do
+               s <- parseScalarString ln val
+               p <- either (Left . mkErr ln . ErrRuleProfile) Right (parseRuleProfile s)
+               Right (cfg { scRules = rp { rpProfile = p } })
+             RKDenyWarnings -> do
+               b <- parseTomlBool ln val
+               Right (cfg { scRules = rp { rpDenyWarnings = b } })
+             RKSelect -> do
+               xs <- parseStringArray ln val
+               codeLists <- mapM (either (Left . mkErr ln . ErrLintSelector) (Right . NE.toList) . parseLintSelector) xs
+               Right (cfg { scRules = rp { rpSelect = SelectOnly (Set.fromList (concat codeLists)) } })
+             RKAllow  -> applyGroupLevel LevelAllow
+             RKWarn   -> applyGroupLevel LevelWarn
+             RKDeny   -> applyGroupLevel LevelDeny
+             RKForbid -> applyGroupLevel LevelForbid
+           Nothing -> do
+             lvlRaw  <- parseScalarString ln val
+             lvl     <- either (Left . mkErr ln . ErrLintLevel) Right (parseLintLevel lvlRaw)
+             codesNE <- either (Left . mkErr ln . ErrLintSelector) Right (parseLintSelector key)
+             let levels' = foldr (`setRuleLevel` lvl) (rpLevels rp) (NE.toList codesNE)
+             Right (cfg { scRules = rp { rpLevels = levels' } })
 
-    applyLexiconKV :: Int -> Text -> Text -> StrictConfig -> Either Text StrictConfig
+    applyLexiconKV :: Int -> Text -> Text -> StrictConfig -> Either ConfigParseError StrictConfig
     applyLexiconKV ln key val cfg =
       let lp = scLexicon cfg
           normSet = Set.fromList . map (T.toCaseFold . T.strip)
       in case T.toCaseFold key of
            "allow_metaphors" -> do
              xs <- parseStringArray ln val
-             Right $ cfg { scLexicon = lp { lpAllowMetaphors = lpAllowMetaphors lp <> normSet xs } }
+             Right (cfg { scLexicon = lp { lpAllowMetaphors = lpAllowMetaphors lp <> normSet xs } })
            "deny_terms" -> do
              xs <- parseStringArray ln val
-             Right $ cfg { scLexicon = lp { lpDenyTerms = lpDenyTerms lp <> normSet xs } }
+             Right (cfg { scLexicon = lp { lpDenyTerms = lpDenyTerms lp <> normSet xs } })
            "allow_modifiers" -> do
              xs <- parseStringArray ln val
-             Right $ cfg { scLexicon = lp { lpAllowModifiers = lpAllowModifiers lp <> normSet xs } }
+             Right (cfg { scLexicon = lp { lpAllowModifiers = lpAllowModifiers lp <> normSet xs } })
            "deny_evaluatives" -> do
              xs <- parseStringArray ln val
-             Right $ cfg { scLexicon = lp { lpDenyEvaluatives = lpDenyEvaluatives lp <> normSet xs } }
+             Right (cfg { scLexicon = lp { lpDenyEvaluatives = lpDenyEvaluatives lp <> normSet xs } })
            "allow_idioms" -> do
              xs <- parseStringArray ln val
              pairs <- mapM parseIdiomPair xs
-             Right $ cfg { scLexicon = lp { lpAllowIdioms = lpAllowIdioms lp <> Set.fromList pairs } }
+             Right (cfg { scLexicon = lp { lpAllowIdioms = lpAllowIdioms lp <> Set.fromList pairs } })
            "allow_code_atoms" -> do
              xs <- parseStringArray ln val
-             Right $ cfg { scLexicon = lp { lpAllowCodeAtoms = lpAllowCodeAtoms lp <> normSet xs } }
+             Right (cfg { scLexicon = lp { lpAllowCodeAtoms = lpAllowCodeAtoms lp <> normSet xs } })
            "deny_anthropomorphic_verbs" -> do
              xs <- parseStringArray ln val
-             Right $ cfg { scLexicon = lp { lpDenyAnthropomorphicVerbs = lpDenyAnthropomorphicVerbs lp <> normSet xs } }
-           other -> Left (errAt ln ("Unknown key in [lexicon]: \"" <> other <> "\""))
+             Right (cfg { scLexicon = lp { lpDenyAnthropomorphicVerbs = lpDenyAnthropomorphicVerbs lp <> normSet xs } })
+           otherKey -> Left (mkErr ln (ErrUnknownKey SecLexicon otherKey))
       where
+        parseIdiomPair :: Text -> Either ConfigParseError (Text, Text)
         parseIdiomPair txt = case T.words (T.toCaseFold txt) of
-          [m, h] -> Right (m, h)
-          _ -> Left (errAt ln ("allow_idioms entries must be \"<modifier> <head>\", got: \"" <> txt <> "\""))
+          [] -> Left (mkErr ln (ErrMalformedIdiom txt))
+          (m : rest1) -> case rest1 of
+            [] -> Left (mkErr ln (ErrMalformedIdiom txt))
+            (h : trailing)
+              | null trailing -> Right (m, h)
+              | otherwise     -> Left (mkErr ln (ErrMalformedIdiom txt))
 
-    applyFilesKV :: Int -> Text -> Text -> StrictConfig -> Either Text StrictConfig
+    applyFilesKV :: Int -> Text -> Text -> StrictConfig -> Either ConfigParseError StrictConfig
     applyFilesKV ln key val cfg =
       let fpPol = scFiles cfg
       in case T.toCaseFold key of
            "include" -> do
              xs <- parseStringArray ln val
-             Right $ cfg { scFiles = fpPol { fpInclude = xs } }
+             Right (cfg { scFiles = fpPol { fpInclude = xs } })
            "exclude" -> do
              xs <- parseStringArray ln val
-             Right $ cfg { scFiles = fpPol { fpExclude = xs } }
-           other -> Left (errAt ln ("Unknown key in [files]: \"" <> other <> "\""))
+             Right (cfg { scFiles = fpPol { fpExclude = xs } })
+           otherKey -> Left (mkErr ln (ErrUnknownKey SecFiles otherKey))
 
-    applyHarvestKV :: Int -> Text -> Text -> StrictConfig -> Either Text StrictConfig
+    applyHarvestKV :: Int -> Text -> Text -> StrictConfig -> Either ConfigParseError StrictConfig
     applyHarvestKV ln key val cfg =
       let hp = scHarvest cfg
       in case T.toCaseFold key of
            "include_dirs" -> do
              xs <- parseStringArray ln val
-             Right $ cfg { scHarvest = hp { hpIncludeDirs = map T.unpack xs } }
+             Right (cfg { scHarvest = hp { hpIncludeDirs = map T.unpack xs } })
            "exclude_dirs" -> do
              xs <- parseStringArray ln val
-             Right $ cfg { scHarvest = hp { hpExcludeDirs = map T.unpack xs } }
-           other -> Left (errAt ln ("Unknown key in [harvest]: \"" <> other <> "\""))
+             Right (cfg { scHarvest = hp { hpExcludeDirs = map T.unpack xs } })
+           otherKey -> Left (mkErr ln (ErrUnknownKey SecHarvest otherKey))
 
-    applySectionsKV :: Int -> Text -> Text -> StrictConfig -> Either Text StrictConfig
+    applySectionsKV :: Int -> Text -> Text -> StrictConfig -> Either ConfigParseError StrictConfig
     applySectionsKV ln key val cfg =
       let spPol = scSections cfg
           normSet = Set.fromList . map (T.toCaseFold . T.strip)
       in case T.toCaseFold key of
            "ignore_headings" -> do
              xs <- parseStringArray ln val
-             Right $ cfg { scSections = spPol { spIgnoreHeadings = spIgnoreHeadings spPol <> normSet xs } }
+             Right (cfg { scSections = spPol { spIgnoreHeadings = spIgnoreHeadings spPol <> normSet xs } })
            "negative_qud_headings" -> do
              xs <- parseStringArray ln val
-             Right $ cfg { scSections = spPol { spNegativeQudHeadings = spNegativeQudHeadings spPol <> normSet xs } }
-           other -> Left (errAt ln ("Unknown key in [sections]: \"" <> other <> "\""))
+             Right (cfg { scSections = spPol { spNegativeQudHeadings = spNegativeQudHeadings spPol <> normSet xs } })
+           otherKey -> Left (mkErr ln (ErrUnknownKey SecSections otherKey))
 
-    applyThresholdsKV :: Int -> Text -> Text -> StrictConfig -> Either Text StrictConfig
+    applyThresholdsKV :: Int -> Text -> Text -> StrictConfig -> Either ConfigParseError StrictConfig
     applyThresholdsKV ln key val cfg =
       let tc = scThresholds cfg
       in case T.toCaseFold key of
            "mlf_max_islands" -> do
              n <- parseTomlInt ln val
              if n >= 1
-               then Right $ cfg { scThresholds = tc { tcMlfMaxIslands = n } }
-               else Left (errAt ln "mlf_max_islands must be >= 1")
+               then Right (cfg { scThresholds = tc { tcMlfMaxIslands = n } })
+               else Left (mkErr ln (ErrOutOfRange "mlf_max_islands" "must be >= 1"))
            "mlf_min_code_pct" -> do
              n <- parseTomlInt ln val
              if n >= 0 && n <= 100
-               then Right $ cfg { scThresholds = tc { tcMlfMinCodePct = n } }
-               else Left (errAt ln "mlf_min_code_pct must be between 0 and 100")
+               then Right (cfg { scThresholds = tc { tcMlfMinCodePct = n } })
+               else Left (mkErr ln (ErrOutOfRange "mlf_min_code_pct" "must be between 0 and 100"))
            "jaccard_overlap" -> do
              d <- parseUnitDouble ln "jaccard_overlap" val
-             Right $ cfg { scThresholds = tc { tcJaccardOverlap = d } }
+             Right (cfg { scThresholds = tc { tcJaccardOverlap = d } })
            "jsd_overlap" -> do
              d <- parseUnitDouble ln "jsd_overlap" val
-             Right $ cfg { scThresholds = tc { tcJsdOverlap = d } }
+             Right (cfg { scThresholds = tc { tcJsdOverlap = d } })
            "gini_imbalance" -> do
              d <- parseUnitDouble ln "gini_imbalance" val
-             Right $ cfg { scThresholds = tc { tcGiniImbalance = d } }
+             Right (cfg { scThresholds = tc { tcGiniImbalance = d } })
            "shannon_imbalance" -> do
              d <- parseUnitDouble ln "shannon_imbalance" val
-             Right $ cfg { scThresholds = tc { tcShannonImbalance = d } }
+             Right (cfg { scThresholds = tc { tcShannonImbalance = d } })
            "dilution_min_tokens" -> do
              n <- parseTomlInt ln val
              if n >= 1
-               then Right $ cfg { scThresholds = tc { tcDilutionMinTokens = n } }
-               else Left (errAt ln "dilution_min_tokens must be >= 1")
+               then Right (cfg { scThresholds = tc { tcDilutionMinTokens = n } })
+               else Left (mkErr ln (ErrOutOfRange "dilution_min_tokens" "must be >= 1"))
            "dilution_min_ratio" -> do
              d <- parseUnitDouble ln "dilution_min_ratio" val
-             Right $ cfg { scThresholds = tc { tcDilutionMinRatio = d } }
-           other -> Left (errAt ln ("Unknown key in [thresholds]: \"" <> other <> "\""))
+             Right (cfg { scThresholds = tc { tcDilutionMinRatio = d } })
+           otherKey -> Left (mkErr ln (ErrUnknownKey SecThresholds otherKey))
 
-    prefixErr :: Int -> Either Text a -> Either Text a
-    prefixErr ln = either (Left . errAt ln) Right
-
-    parseUnitDouble :: Int -> Text -> Text -> Either Text Double
+    parseUnitDouble :: Int -> Text -> Text -> Either ConfigParseError Double
     parseUnitDouble ln nm raw = do
       d <- parseTomlDouble ln raw
       if d >= 0.0 && d <= 1.0
         then Right d
-        else Left (errAt ln (nm <> " must be in [0.0, 1.0]"))
+        else Left (mkErr ln (ErrOutOfRange nm "must be in [0.0, 1.0]"))
 
-    parseTomlBool :: Int -> Text -> Either Text Bool
-    parseTomlBool ln raw = case T.toCaseFold (T.strip raw) of
-      "true"  -> Right True
-      "false" -> Right False
-      other   -> Left (errAt ln ("Expected boolean true/false, got: " <> other))
+    parseTomlBool :: Int -> Text -> Either ConfigParseError Bool
+    parseTomlBool ln raw =
+      let stripped = T.strip raw
+      in case Map.lookup (T.toCaseFold stripped) boolMap of
+           Just b  -> Right b
+           Nothing -> Left (mkErr ln (ErrInvalidBool stripped))
+      where
+        boolMap :: Map Text Bool
+        boolMap = Map.fromList [("true", True), ("false", False)]
 
-    parseTomlInt :: Int -> Text -> Either Text Int
+    parseTomlInt :: Int -> Text -> Either ConfigParseError Int
     parseTomlInt ln raw = case readMaybe (T.unpack (T.strip raw)) of
       Just n  -> Right n
-      Nothing -> Left (errAt ln ("Expected integer, got: " <> raw))
+      Nothing -> Left (mkErr ln (ErrInvalidInt raw))
 
-    parseTomlDouble :: Int -> Text -> Either Text Double
+    parseTomlDouble :: Int -> Text -> Either ConfigParseError Double
     parseTomlDouble ln raw = case readMaybe (T.unpack (T.strip raw)) of
       Just d  -> Right d
-      Nothing -> Left (errAt ln ("Expected number, got: " <> raw))
+      Nothing -> Left (mkErr ln (ErrInvalidDouble raw))
 
-    parseScalarString :: Int -> Text -> Either Text Text
+    parseScalarString :: Int -> Text -> Either ConfigParseError Text
     parseScalarString ln raw =
       let s = T.strip raw
       in case T.uncons s of
-           Just ('"', _) | T.length s >= 2 && "\"" `T.isSuffixOf` s ->
-             Right (unescapeDouble (T.drop 1 (T.dropEnd 1 s)))
-           Just ('\'', _) | T.length s >= 2 && "'" `T.isSuffixOf` s ->
-             Right (T.drop 1 (T.dropEnd 1 s))
-           _ -> Left (errAt ln ("Expected quoted string, got: " <> raw))
+           Nothing -> Left (mkErr ln (ErrExpectedString raw))
+           Just (openChar, rest)
+             | openChar == '"'  -> scanQuoted True (InDoubleQuote Unescaped) [] (T.unpack rest)
+             | openChar == '\'' -> scanQuoted False InSingleQuote [] (T.unpack rest)
+             | otherwise        -> Left (mkErr ln (ErrExpectedString raw))
+      where
+        scanQuoted :: Bool -> TomlQuoteState -> String -> String -> Either ConfigParseError Text
+        scanQuoted isDouble st acc chars = case chars of
+          [] -> case st of
+            OutsideQuotes    -> Right (decodeIfDouble isDouble (T.pack (reverse acc)))
+            InSingleQuote    -> Left (mkErr ln ErrUnterminatedQuote)
+            InDoubleQuote {} -> Left (mkErr ln ErrUnterminatedQuote)
+          (c : cs) ->
+            let st' = stepTomlQuoteState st c
+            in case st' of
+                 OutsideQuotes ->
+                   if null cs
+                     then Right (decodeIfDouble isDouble (T.pack (reverse acc)))
+                     else Left (mkErr ln (ErrExpectedString raw))
+                 InSingleQuote ->
+                   scanQuoted isDouble st' (c : acc) cs
+                 InDoubleQuote {} ->
+                   scanQuoted isDouble st' (c : acc) cs
 
-    parseStringArray :: Int -> Text -> Either Text [Text]
+        decodeIfDouble :: Bool -> Text -> Text
+        decodeIfDouble True  txt = unescapeDouble txt
+        decodeIfDouble False txt = txt
+
+    parseStringArray :: Int -> Text -> Either ConfigParseError [Text]
     parseStringArray ln raw =
       let s = T.strip raw
       in if "[" `T.isPrefixOf` s && "]" `T.isSuffixOf` s
-           then
-             let inner = T.strip (T.drop 1 (T.dropEnd 1 s))
-             in if T.null inner
-                  then Right []
-                  else mapM (parseScalarString ln) (splitArrayItems inner)
-           else Left (errAt ln ("Expected array [...], got: " <> raw))
+           then do
+             bal <- liftReason ln (bracketBalance s)
+             if bal /= 0
+               then Left (mkErr ln (ErrExpectedArray raw))
+               else
+                 let inner = T.strip (T.drop 1 (T.dropEnd 1 s))
+                 in if T.null inner
+                      then Right []
+                      else do
+                        items <- liftReason ln (splitArrayItems inner)
+                        mapM (parseScalarString ln) items
+           else Left (mkErr ln (ErrExpectedArray raw))
 
-    splitArrayItems :: Text -> [Text]
-    splitArrayItems t =
-      filter (not . T.null . T.strip) $
-        map T.pack (goSplit False Nothing "" (T.unpack t))
-      where
-        goSplit _ _ acc [] = [reverse acc]
-        goSplit esc (Just q) acc (c : cs)
-          | esc                  = goSplit False (Just q) (c : acc) cs
-          | c == '\\' && q == '"'= goSplit True (Just q) (c : acc) cs
-          | c == q               = goSplit False Nothing (c : acc) cs
-          | otherwise            = goSplit False (Just q) (c : acc) cs
-        goSplit _ Nothing acc (c : cs)
-          | c == '"' || c == '\'' = goSplit False (Just c) (c : acc) cs
-          | c == ','              = reverse acc : goSplit False Nothing "" cs
-          | otherwise             = goSplit False Nothing (c : acc) cs
+    splitArrayItems :: Text -> Either ConfigErrorReason [Text]
+    splitArrayItems =
+      fmap (filter (not . T.null . T.strip) . reverse)
+        . scanWithQuoteState
+            (\(cur, items) c ->
+              if c == ','
+                then ScanContinue ("", T.pack (reverse cur) : items)
+                else ScanContinue (c : cur, items))
+            (\(cur, items) c -> (c : cur, items))
+            (\(cur, items) st -> case st of
+              OutsideQuotes    -> Right (T.pack (reverse cur) : items)
+              InSingleQuote    -> Left ErrUnterminatedQuote
+              InDoubleQuote {} -> Left ErrUnterminatedQuote)
+            ("", [])
 
     unescapeDouble :: Text -> Text
     unescapeDouble = goUnesc . T.unpack
       where
+        goUnesc :: String -> Text
         goUnesc [] = ""
-        goUnesc ('\\' : 'n' : cs)  = T.cons '\n' (goUnesc cs)
-        goUnesc ('\\' : 't' : cs)  = T.cons '\t' (goUnesc cs)
-        goUnesc ('\\' : '"' : cs)  = T.cons '"' (goUnesc cs)
-        goUnesc ('\\' : '\\' : cs) = T.cons '\\' (goUnesc cs)
-        goUnesc (c : cs)           = T.cons c (goUnesc cs)
+        goUnesc ('\\' : rest) = case rest of
+          []         -> "\\"
+          ('n' : cs) -> T.cons '\n' (goUnesc cs)
+          ('t' : cs) -> T.cons '\t' (goUnesc cs)
+          ('"' : cs) -> T.cons '"' (goUnesc cs)
+          ('\\' : cs)-> T.cons '\\' (goUnesc cs)
+          (c : cs)   -> T.cons c (goUnesc cs)
+        goUnesc (c : cs) = T.cons c (goUnesc cs)
 
+-- | Strip trailing `#` comments outside quoted TOML string literals.
 stripCommentOutsideQuotes :: Text -> Text
-stripCommentOutsideQuotes = T.pack . go False Nothing . T.unpack
-  where
-    go _ _ [] = []
-    go esc (Just q) (c : cs)
-      | esc                  = c : go False (Just q) cs
-      | c == '\\' && q == '"'= c : go True (Just q) cs
-      | c == q               = c : go False Nothing cs
-      | otherwise            = c : go False (Just q) cs
-    go _ Nothing ('#' : _) = []
-    go _ Nothing (c : cs)
-      | c == '"' || c == '\'' = c : go False (Just c) cs
-      | otherwise             = c : go False Nothing cs
+stripCommentOutsideQuotes raw =
+  either (const raw) id $
+    scanWithQuoteState
+      (\acc c ->
+        if c == '#'
+          then ScanStop (T.pack (reverse acc))
+          else ScanContinue (c : acc))
+      (flip (:))
+      (\acc st -> case st of
+        OutsideQuotes    -> Right (T.pack (reverse acc))
+        InSingleQuote    -> Right (T.pack (reverse acc))
+        InDoubleQuote {} -> Right (T.pack (reverse acc)))
+      ""
+      raw
 
-breakEqOutsideQuotes :: String -> Maybe (String, String)
-breakEqOutsideQuotes = go False Nothing ""
+breakEqOutsideQuotes :: Text -> EqBreakResult
+breakEqOutsideQuotes = go OutsideQuotes [] . T.unpack
   where
-    go _ _ _ [] = Nothing
-    go esc (Just q) acc (c : cs)
-      | esc                   = go False (Just q) (c : acc) cs
-      | c == '\\' && q == '"' = go True (Just q) (c : acc) cs
-      | c == q                = go False Nothing (c : acc) cs
-      | otherwise             = go False (Just q) (c : acc) cs
-    go _ Nothing acc ('=' : cs) = Just (reverse acc, cs)
-    go _ Nothing acc (c : cs)
-      | c == '"' || c == '\'' = go False (Just c) (c : acc) cs
-      | otherwise             = go False Nothing (c : acc) cs
+    go :: TomlQuoteState -> String -> String -> EqBreakResult
+    go st acc chars = case chars of
+      [] -> case st of
+        OutsideQuotes    -> NoEqFound
+        InSingleQuote    -> EqUnclosedQuote
+        InDoubleQuote {} -> EqUnclosedQuote
+      (c : cs) -> case st of
+        OutsideQuotes
+          | c == '='  -> EqFound (T.pack (reverse acc)) (T.pack cs)
+          | otherwise -> go (stepTomlQuoteState st c) (c : acc) cs
+        InSingleQuote ->
+          go (stepTomlQuoteState st c) (c : acc) cs
+        InDoubleQuote {} ->
+          go (stepTomlQuoteState st c) (c : acc) cs
 
 -- | Match a repository-relative path against a gitignore/glob pattern supporting
 -- `*` (within segment), `**` (zero or more segments), and `?`.
@@ -645,71 +1041,145 @@ matchGlob rawPat rawPath =
       baseName = T.pack (takeFileName (T.unpack pathText))
   in case patSegs of
        [] -> False
-       [singlePat]
-         | not ("/" `T.isInfixOf` patText) ->
+       (singlePat : restSegs)
+         | null restSegs && not ("/" `T.isInfixOf` patText) ->
              matchSeg (T.unpack singlePat) (T.unpack baseName)
              || matchSegments patSegs pathSegs
-       _ -> matchSegments patSegs pathSegs
+         | otherwise ->
+             matchSegments patSegs pathSegs
   where
+    dropLeadingDotSlash :: Text -> Text
     dropLeadingDotSlash t
       | "./" `T.isPrefixOf` t = dropLeadingDotSlash (T.drop 2 t)
       | otherwise             = t
 
     matchSegments :: [Text] -> [Text] -> Bool
     matchSegments [] [] = True
-    matchSegments ("**" : ps) ss =
-      matchSegments ps ss || (not (null ss) && matchSegments ("**" : ps) (drop 1 ss))
-    matchSegments (p : ps) (s : ss) =
-      matchSeg (T.unpack p) (T.unpack s) && matchSegments ps ss
-    matchSegments _ _ = False
+    matchSegments [] (_seg : _rest) = False
+    matchSegments (pat : ps) ss
+      | pat == "**" =
+          matchSegments ps ss
+          || case ss of
+               []         -> False
+               (_hd : tl) -> matchSegments (pat : ps) tl
+      | otherwise = case ss of
+          []       -> False
+          (s : sr) -> matchSeg (T.unpack pat) (T.unpack s) && matchSegments ps sr
 
     matchSeg :: String -> String -> Bool
     matchSeg [] [] = True
-    matchSeg ('*' : ps) ss =
-      matchSeg ps ss || (not (null ss) && matchSeg ('*' : ps) (drop 1 ss))
-    matchSeg ('?' : ps) (_ : ss) = matchSeg ps ss
-    matchSeg (p : ps) (s : ss)
-      | p == s    = matchSeg ps ss
-      | otherwise = False
-    matchSeg _ _ = False
+    matchSeg [] (_ch : _rest) = False
+    matchSeg (p : ps) ss
+      | p == '*' =
+          matchSeg ps ss
+          || case ss of
+               []         -> False
+               (_hd : tl) -> matchSeg (p : ps) tl
+      | p == '?' = case ss of
+          []         -> False
+          (_hd : tl) -> matchSeg ps tl
+      | otherwise = case ss of
+          []       -> False
+          (c : cs) -> p == c && matchSeg ps cs
+
+-- | Failures encountered when discovering target files or walking directories.
+data DiscoveryError
+  = MissingTargetPath !FilePath
+  | UnreadableDirectory !FilePath !Text
+  deriving stock (Eq, Show)
+
+-- | Render a 'DiscoveryError' into human-readable text.
+renderDiscoveryError :: DiscoveryError -> Text
+renderDiscoveryError = \case
+  MissingTargetPath target ->
+    "Path does not exist: " <> T.pack target
+  UnreadableDirectory dir msg ->
+    "Cannot read directory \"" <> T.pack dir <> "\": " <> msg
 
 -- | Discover target Markdown files from CLI file and directory arguments,
 -- applying '[files]' include allowlists and exclude denylists (with denylist
--- precedence when walking directories).
+-- precedence when walking directories), safely avoiding symlink cycles and
+-- reporting missing targets or unreadable directories.
 discoverTargetFiles
   :: FilePolicy
   -> Bool         -- ^ Bypass exclude denylist (`--no-ignore`)
   -> [FilePath]
-  -> IO (Either Text [FilePath])
-discoverTargetFiles FilePolicy {..} noIgnore inputs = do
-  results <- forM inputs $ \target -> do
-    isFile <- doesFileExist target
-    if isFile
-      then pure (Right [target])
-      else do
-        isDir <- doesDirectoryExist target
-        if isDir
-          then Right <$> walkTargetDir target target
-          else pure (Left ("Path does not exist: " <> T.pack target))
-  pure $ sort . concat <$> sequence results
+  -> IO (Either DiscoveryError [FilePath])
+discoverTargetFiles FilePolicy { fpInclude, fpExclude } noIgnore inputs = do
+  results <- mapM discoverOne inputs
+  case sequence results of
+    Left err       -> pure (Left err)
+    Right fileGrps -> pure (Right (sort (concat fileGrps)))
   where
-    walkTargetDir :: FilePath -> FilePath -> IO [FilePath]
-    walkTargetDir root dir = do
-      names <- listDirectory dir
-      let paths = map (dir </>) names
-      subResults <- forM paths $ \p -> do
+    discoverOne :: FilePath -> IO (Either DiscoveryError [FilePath])
+    discoverOne target = do
+      isFile <- doesFileExist target
+      if isFile
+        then pure (Right [target])
+        else do
+          isDir <- doesDirectoryExist target
+          if isDir
+            then do
+              canonRes <- try @IOException (canonicalizePath target)
+              case canonRes of
+                Left ioErr ->
+                  pure (Left (UnreadableDirectory target (T.pack (displayException ioErr))))
+                Right canonRoot -> do
+                  walkRes <- walkTargetDir (Set.singleton canonRoot) target target
+                  pure (fmap snd walkRes)
+            else pure (Left (MissingTargetPath target))
+
+    walkTargetDir
+      :: Set FilePath
+      -> FilePath
+      -> FilePath
+      -> IO (Either DiscoveryError (Set FilePath, [FilePath]))
+    walkTargetDir visited root dir = do
+      namesRes <- try @IOException (listDirectory dir)
+      case namesRes of
+        Left ioErr ->
+          pure (Left (UnreadableDirectory dir (T.pack (displayException ioErr))))
+        Right names ->
+          walkEntries visited root (map (dir </>) names) []
+
+    walkEntries
+      :: Set FilePath
+      -> FilePath
+      -> [FilePath]
+      -> [FilePath]
+      -> IO (Either DiscoveryError (Set FilePath, [FilePath]))
+    walkEntries visited root remaining acc = case remaining of
+      [] -> pure (Right (visited, acc))
+      (p : rest) -> do
         let rel = makeRelative root p
         isD <- doesDirectoryExist p
         if isD
           then
             if not noIgnore && isDirExcluded rel (takeFileName p)
-              then pure []
-              else walkTargetDir root p
-          else
-            let okInc = null fpInclude || any (`matchGlob` rel) fpInclude
-                okExc = not noIgnore && any (`matchGlob` rel) fpExclude
-            in pure [p | okInc && not okExc]
-      pure (concat subResults)
+              then walkEntries visited root rest acc
+              else do
+                canonRes <- try @IOException (canonicalizePath p)
+                case canonRes of
+                  Left ioErr ->
+                    pure (Left (UnreadableDirectory p (T.pack (displayException ioErr))))
+                  Right canonSub ->
+                    if Set.member canonSub visited
+                      then walkEntries visited root rest acc
+                      else do
+                        subRes <- walkTargetDir (Set.insert canonSub visited) root p
+                        case subRes of
+                          Left err -> pure (Left err)
+                          Right (visited', subFiles) ->
+                            walkEntries visited' root rest (acc <> subFiles)
+          else do
+            isF <- doesFileExist p
+            if not isF
+              then walkEntries visited root rest acc
+              else
+                let okInc = null fpInclude || any (`matchGlob` rel) fpInclude
+                    okExc = not noIgnore && any (`matchGlob` rel) fpExclude
+                    acc'  = if okInc && not okExc then p : acc else acc
+                in walkEntries visited root rest acc'
 
     isDirExcluded :: FilePath -> FilePath -> Bool
     isDirExcluded rel name =
@@ -731,7 +1201,7 @@ scaffoldStrictToml symbols =
           then [ "# MyComponent = \"Component\""
                , "# MyEndpoint = \"Endpoint\""
                ]
-          else [ quoteIfNeeded sym <> " = \"" <> srt <> "\""
+          else [ quoteIfNeeded sym <> " = \"" <> escapeTomlString srt <> "\""
                | (sym, srt) <- nominalTerms
                ]
   in T.unlines $
@@ -770,10 +1240,19 @@ scaffoldStrictToml symbols =
           , "# negative_qud_headings = [\"Caveats\"]"
           ]
   where
+    isCandidateTerm :: Text -> Bool
     isCandidateTerm s = case T.uncons s of
-      Just (c, _) -> (isAlphaNum c || c == '/') && not (isSpace c)
-      Nothing     -> False
+      Just pair -> let c = fst pair in (isAlphaNum c || c == '/') && not (isSpace c)
+      Nothing   -> False
 
+    escapeTomlString :: Text -> Text
+    escapeTomlString =
+      T.replace "\t" "\\t"
+        . T.replace "\n" "\\n"
+        . T.replace "\"" "\\\""
+        . T.replace "\\" "\\\\"
+
+    quoteIfNeeded :: Text -> Text
     quoteIfNeeded k
-      | T.all (\c -> isAlphaNum c || c == '_' || c == '-') k = k
-      | otherwise = "\"" <> k <> "\""
+      | not (T.null k) && T.all (\c -> isAlphaNum c || c == '_' || c == '-') k = k
+      | otherwise = "\"" <> escapeTomlString k <> "\""
