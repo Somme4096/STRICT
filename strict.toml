@@ -56,7 +56,6 @@ exclude = [
   "node_modules/**",
   "target/**",
   "CHANGELOG.md",
-  "REFERENCES.md",
   "examples/ai_slop_spec.md"
 ]
 
