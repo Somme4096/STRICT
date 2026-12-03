@@ -1449,6 +1449,7 @@ classifyInlineCode symTbl surf low sp
       [ "rs", "hs", "py", "ts", "tsx", "js", "jsx", "go", "zig", "c", "h", "cpp"
       , "toml", "yaml", "yml", "json", "md", "txt", "sh", "ps1", "bat", "lock"
       , "html", "css", "svg", "png", "exe", "app", "db", "sql", "cabal", "nix"
+      , "bib", "pkl"
       ]
 
     hasFileExtension s
