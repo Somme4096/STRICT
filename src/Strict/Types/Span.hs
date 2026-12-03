@@ -160,7 +160,7 @@ data Pillar
   = PillarEnvironment  -- ^ Band E0xx: exogenous signature & workspace axioms
   | PillarSyntax       -- ^ Band E1xx: inline quotation, code-switching & categorial syntax
   | PillarTerminology  -- ^ Band E2xx: closed-world terminology, aliases & reference
-  | PillarCollocation  -- ^ Band E3xx: selectional sorts, TCL animacy & graded coeffects
+  | PillarCollocation  -- ^ Band E3xx: selectional sorts, TCL animacy, veridicality & graded coeffects
   | PillarRelational   -- ^ Band E4xx: clausal pragmatics, QUD, Centering & Entity Grid
   | PillarStructure    -- ^ Band E5xx: section-tree partitioning & propositional density
   deriving stock (Eq, Ord, Enum, Bounded, Show)
@@ -193,7 +193,7 @@ stabilityName = \case
 --   * E0xx: Environment & exogenous signature axioms
 --   * E1xx: Surface syntax, quotation & categorial parsing
 --   * E2xx: Closed-world terminology & endophoric binding
---   * E3xx: Sort lattice, TCL animacy & graded coeffects
+--   * E3xx: Sort lattice, TCL animacy, veridicality & graded coeffects
 --   * E4xx: Clause pragmatics & local discourse coherence
 --   * E5xx: Document-tree macro-structure & statistical balance
 data LintCode
@@ -209,6 +209,7 @@ data LintCode
   | E302_AnthropomorphicAnimacy
   | E303_UnwitnessedEvaluative
   | E304_UnmeasuredGradable
+  | E305_UnlicensedVeridical
   | E401_VacuousConditional
   | E402_PleonasticPredication
   | E403_ParatacticAntithesis
@@ -237,6 +238,7 @@ lintCodeTag = \case
   E302_AnthropomorphicAnimacy -> "E302"
   E303_UnwitnessedEvaluative  -> "E303"
   E304_UnmeasuredGradable     -> "E304"
+  E305_UnlicensedVeridical    -> "E305"
   E401_VacuousConditional     -> "E401"
   E402_PleonasticPredication  -> "E402"
   E403_ParatacticAntithesis   -> "E403"
@@ -261,6 +263,7 @@ lintCodeSlug = \case
   E302_AnthropomorphicAnimacy -> "anthropomorphic-animacy"
   E303_UnwitnessedEvaluative  -> "unwitnessed-evaluative"
   E304_UnmeasuredGradable     -> "unmeasured-gradable"
+  E305_UnlicensedVeridical    -> "unlicensed-veridical"
   E401_VacuousConditional     -> "vacuous-conditional"
   E402_PleonasticPredication  -> "pleonastic-predication"
   E403_ParatacticAntithesis   -> "paratactic-antithesis"
@@ -296,6 +299,7 @@ lintBandOf = \case
   E302_AnthropomorphicAnimacy  -> BandE3
   E303_UnwitnessedEvaluative   -> BandE3
   E304_UnmeasuredGradable      -> BandE3
+  E305_UnlicensedVeridical     -> BandE3
   E401_VacuousConditional      -> BandE4
   E402_PleonasticPredication   -> BandE4
   E403_ParatacticAntithesis    -> BandE4
@@ -333,6 +337,7 @@ lintPillar = \case
   E302_AnthropomorphicAnimacy -> PillarCollocation
   E303_UnwitnessedEvaluative  -> PillarCollocation
   E304_UnmeasuredGradable     -> PillarCollocation
+  E305_UnlicensedVeridical    -> PillarCollocation
   E401_VacuousConditional     -> PillarRelational
   E402_PleonasticPredication  -> PillarRelational
   E403_ParatacticAntithesis   -> PillarRelational
@@ -357,6 +362,7 @@ lintDefaultSeverity = \case
   E302_AnthropomorphicAnimacy -> SevError
   E303_UnwitnessedEvaluative  -> SevError
   E304_UnmeasuredGradable     -> SevWarning
+  E305_UnlicensedVeridical    -> SevError
   E401_VacuousConditional     -> SevError
   E402_PleonasticPredication  -> SevWarning
   E403_ParatacticAntithesis   -> SevError
@@ -381,6 +387,7 @@ lintStability = \case
   E302_AnthropomorphicAnimacy -> StabilityCore
   E303_UnwitnessedEvaluative  -> StabilityStandard
   E304_UnmeasuredGradable     -> StabilityStandard
+  E305_UnlicensedVeridical    -> StabilityCore
   E401_VacuousConditional     -> StabilityStandard
   E402_PleonasticPredication  -> StabilityStandard
   E403_ParatacticAntithesis   -> StabilityStandard
@@ -406,6 +413,7 @@ lintFormalRule = \case
   E302_AnthropomorphicAnimacy -> "T-TCL-Animacy (Asher TCL Presupposition & GL Qualia)"
   E303_UnwitnessedEvaluative  -> "T-EvalDischarge (Speaker-Oriented Coeffect)"
   E304_UnmeasuredGradable     -> "T-DegreeWitness (Relative Gradable Standard)"
+  E305_UnlicensedVeridical    -> "T-TCL-Veridical (Austin Trouser-Word, TCL Co-Composition & VERUM)"
   E401_VacuousConditional     -> "T-StalnakerInf (Non-Zero Presuppositional Gain)"
   E402_PleonasticPredication  -> "T-NonAnalytic (Cognate Theta-Redundancy)"
   E403_ParatacticAntithesis   -> "T-ContrastConn (SDRT Antithesis Realization)"
@@ -430,6 +438,7 @@ lintCitation = \case
   E302_AnthropomorphicAnimacy -> "Asher (2011); Pustejovsky (1995); Silverstein (1976); Dowty (1991); Levin (1993)"
   E303_UnwitnessedEvaluative  -> "Kamp & Partee (1995); Potts (2005)"
   E304_UnmeasuredGradable     -> "Kennedy (2007)"
+  E305_UnlicensedVeridical    -> "Austin (1962), Pustejovsky (1995), Romero & Han (2004), Partee (2010), Asher (2011), Del Pinal (2015)"
   E401_VacuousConditional     -> "Stalnaker (1978); Grice (1975)"
   E402_PleonasticPredication  -> "Pustejovsky (1995); Grice (1975)"
   E403_ParatacticAntithesis   -> "Asher & Lascarides (2003); Grosz, Joshi & Weinstein (1995)"

@@ -1082,7 +1082,7 @@ existingLinguisticTests =
             , assertBool "github prefix" ("::error " `T.isPrefixOf` ghTxt)
             , assertBool "compact line" ("error[E303] (unwitnessed-evaluative)" `T.isInfixOf` compTxt)
             ])
-     , testPure "77. rules table & explain catalog cover all 21 rules with literature citations"
+     , testPure "77. rules table & explain catalog cover all 22 rules with literature citations"
          (assertAll "rules and explain"
             [ assertBool "all tags in rules table"
                 (all (\c -> lintCodeTag c `T.isInfixOf` renderRulesTable defaultRulePolicy) allLintCodes)
@@ -1092,6 +1092,14 @@ existingLinguisticTests =
                   , assertBool "Pustejovsky (1995)" ("Pustejovsky (1995)" `T.isInfixOf` txt)
                   ])
                 (renderRuleExplanation "E302")
+            , expectRight "renderRuleExplanation E305"
+                (\txt -> assertAll "E305 citations"
+                  [ assertBool "Austin (1962)" ("Austin (1962)" `T.isInfixOf` txt)
+                  , assertBool "Partee (2010)" ("Partee (2010)" `T.isInfixOf` txt)
+                  , assertBool "Del Pinal (2015)" ("Del Pinal (2015)" `T.isInfixOf` txt)
+                  , assertBool "Romero & Han (2004)" ("Romero & Han (2004)" `T.isInfixOf` txt)
+                  ])
+                (renderRuleExplanation "E305")
             ])
      , testPure "78. Auto-fix applies deterministic safe rewrites cleanly without leaving double spaces"
          (assertAll "auto-fix"
@@ -1766,6 +1774,164 @@ discourseAndAllLintCodeTests =
      ]
 
 -- =============================================================================
+-- Veridical Trouser-Word, GL Co-Composition & VERUM Tests (E305)
+-- =============================================================================
+
+veridicalTclTests :: [TestCase]
+veridicalTclTests =
+  let realSymbolClauseDoc = "## Symbols\n`HttpRouter` resolves a real symbol in the code."
+      realSymbolFragDoc   = "## Symbols\nA real symbol in the code."
+      realChecksClauseDoc = "## Validation\n`HttpRouter` performs real checks."
+      realChecksFragDoc   = "## Validation\nReal checks."
+      realCheckDetFrag    = "## Validation\nA real check."
+      broaderTrouserDoc   = T.unlines
+        [ "## Validation"
+        , "`HttpRouter` scans your actual repository."
+        , "`PayloadCodec` emits a genuine error on authentic requests."
+        , "`UserEndpoint` validates legitimate payloads and bona fide tokens."
+        , "`RingBuffer` stores real-world packets."
+        ]
+      broaderVeridDiags =
+        [ d
+        | d <- lintDiags "verid.md" broaderTrouserDoc
+        , diagCode d == E305_UnlicensedVeridical
+        ]
+      quantDoesNotDischargeReal = "## Validation\n`HttpRouter` performs real checks within 5ms."
+      foilDoesNotDischargeEval  = "## Validation\nThe robust mock router drops packets."
+      foilDoesNotDischargeGrad  = "## Validation\nThe fast mock router drops packets."
+      glCoComposedDoc = T.unlines
+        [ "## Semantics"
+        , "`PayloadCodec` encodes real numbers and inspects the real part."
+        , "`HttpRouter` dispatches packets in real time using the real-time parser."
+        , "`UserEndpoint` binds actual parameters and actual arguments to the actual type."
+        , "`RingBuffer` checks the real uid and real gid in real mode."
+        ]
+      foilSameClauseDoc = "## Testing\n`HttpRouter` replaces mock tokens with real tokens."
+      foilUnlikeAdjDoc  = "## Testing\nUnlike a mock router, the real router validates requests."
+      foilUnlikeNounDoc = "## Testing\nUnlike a mock, the real router validates requests."
+      foilCoordDoc      = "## Testing\n`HttpRouter` uses a mock buffer, whereas `PayloadCodec` uses a real buffer."
+      verumVpDoc        = "## Routing\n`HttpRouter` really validates requests."
+      verumActuallyDoc  = "## Routing\n`HttpRouter` actually parses JSON."
+      verumLiterallyDoc = "## Routing\n`HttpRouter` literally rejects malformed tokens."
+      verumAdjIntDoc    = "## Routing\n`HttpRouter` is truly stateless."
+      verumAttrIntDoc   = "## Routing\nThe genuinely deterministic router validates payloads."
+      verumInitialDoc   = "## Routing\nActually, `HttpRouter` validates payloads."
+      verumInitialFix   = applySafeFixes verumInitialDoc (lintDiags "init.md" verumInitialDoc)
+      verumWithFoilDoc  = "## Routing\n`HttpRouter` really validates mock tokens."
+      predRealNoFoilDoc = "## Routing\n`HttpRouter` is real."
+      predRealDiags     = [ d | d <- lintDiags "pred.md" predRealNoFoilDoc, diagCode d == E305_UnlicensedVeridical ]
+      predRealFixRes    = applySafeFixes predRealNoFoilDoc predRealDiags
+      predRealFoilDoc   = "## Routing\nUnlike a mock router, `HttpRouter` is real."
+      pottsRealBacktick = "## Routing\n`HttpRouter` `actually` performs `real` checks."
+      pottsRealCodes    = lintCodes pottsRealBacktick
+      legitRealTypeDoc  = "## Types\nThe `real` type and the `true` literal configure `PayloadCodec`."
+      srRealRep =
+        analyzeDocument
+          (defaultPipelineConfig { pcParser = UseShiftReduce beamWidth16 })
+          mockRepoSymbols
+          "sr.md"
+          realChecksClauseDoc
+      attrRealDoc = "## Symbols\n`HttpRouter` collects the real symbols."
+      attrRealFix = applySafeFixes attrRealDoc (lintDiags "attr.md" attrRealDoc)
+  in [ testPure "E305 catches 'a real symbol in the code' and 'real checks' in both full clauses and fragments"
+         (assertAll "E305 core real examples"
+            [ assertMember "clause real symbol" E305_UnlicensedVeridical (lintCodes realSymbolClauseDoc)
+            , assertMember "fragment A real symbol in the code" E305_UnlicensedVeridical (lintCodes realSymbolFragDoc)
+            , assertMember "clause performs real checks" E305_UnlicensedVeridical (lintCodes realChecksClauseDoc)
+            , assertMember "fragment Real checks" E305_UnlicensedVeridical (lintCodes realChecksFragDoc)
+            , assertMember "fragment A real check" E305_UnlicensedVeridical (lintCodes realCheckDetFrag)
+            , assertMember "ShiftReduce beam-16 parity" E305_UnlicensedVeridical (map diagCode (frDiagnostics srRealRep))
+            ])
+
+     , testPure "E305 catches broader trouser-word validity modifiers (actual, genuine, authentic, legitimate, bona fide, real-world)"
+         (assertEq "6 E305 diagnostics across broader validity modifiers" 6 (length broaderVeridDiags))
+
+     , testPure "Orthogonality of coeffect witnesses: quantitative bounds do not discharge E305, and mock foils do not discharge E303/E304"
+         (assertAll "witness orthogonality"
+            [ assertMember "5ms does not discharge real" E305_UnlicensedVeridical (lintCodes quantDoesNotDischargeReal)
+            , assertMember "mock does not discharge robust (E303)" E303_UnwitnessedEvaluative (lintCodes foilDoesNotDischargeEval)
+            , assertMember "mock does not discharge fast (E304)" E304_UnmeasuredGradable (lintCodes foilDoesNotDischargeGrad)
+            ])
+
+     , testPure "GL / TCL Co-Composition licenses real number, real part, real time, real-time, real uid/gid/mode, and actual parameter/argument/type"
+         (assertNotMember "zero false E305 on GL co-composed terms" E305_UnlicensedVeridical (lintCodes glCoComposedDoc))
+
+     , testPure "Austin-Partee-Del Pinal privative foils (mock, stub, virtual) license trouser-words across clause and coordination"
+         (assertAll "privative foil licensing"
+            [ assertNotMember "same-clause mock -> real" E305_UnlicensedVeridical (lintCodes foilSameClauseDoc)
+            , assertNotMember "Unlike a mock router -> real router" E305_UnlicensedVeridical (lintCodes foilUnlikeAdjDoc)
+            , assertNotMember "Unlike a mock (noun) -> real router" E305_UnlicensedVeridical (lintCodes foilUnlikeNounDoc)
+            , assertNotMember "coordinated mock buffer -> real buffer" E305_UnlicensedVeridical (lintCodes foilCoordDoc)
+            , assertNotMember "Unlike a mock router -> is real" E305_UnlicensedVeridical (lintCodes predRealFoilDoc)
+            ])
+
+     , testPure "Romero & Han VERUM adverbs (really, actually, truly, genuinely, literally) fire E305 and resist foil licensing"
+         (assertAll "VERUM adverbs"
+            [ assertMember "really validates" E305_UnlicensedVeridical (lintCodes verumVpDoc)
+            , assertMember "actually parses" E305_UnlicensedVeridical (lintCodes verumActuallyDoc)
+            , assertMember "literally rejects" E305_UnlicensedVeridical (lintCodes verumLiterallyDoc)
+            , assertMember "is truly stateless" E305_UnlicensedVeridical (lintCodes verumAdjIntDoc)
+            , assertNotMember "no E102 on is truly stateless" E102_StructuralAmbiguity (lintCodes verumAdjIntDoc)
+            , assertMember "genuinely deterministic" E305_UnlicensedVeridical (lintCodes verumAttrIntDoc)
+            , assertMember "Actually, S" E305_UnlicensedVeridical (lintCodes verumInitialDoc)
+            , assertMember "really NOT licensed by mock foil" E305_UnlicensedVeridical (lintCodes verumWithFoilDoc)
+            ])
+
+     , testPure "Auto-fix safely elides attributive and clausal veridicals while keeping predicative 'is real' placeholder-safe"
+         (assertAll "E305 auto-fix safety"
+            [ assertEq "elide attributive real" "## Symbols\n`HttpRouter` collects the symbols." (frFixedText attrRealFix)
+            , assertEq "elide sentence-initial Actually," "## Routing\n`HttpRouter` validates payloads." (frFixedText verumInitialFix)
+            , assertMember "predicative is real fires E305" E305_UnlicensedVeridical (map diagCode predRealDiags)
+            , assertEq "predicative is real untouched by safe auto-fix" predRealNoFoilDoc (frFixedText predRealFixRes)
+            , assertEq "predicative skipped count" 1 (frSkippedCount predRealFixRes)
+            ])
+
+     , testPure "Potts 2D unwrapping catches backtick-laundered `actually` and `real` (E101 + E305) while permitting `real` type"
+         (assertAll "Potts 2D + E305"
+            [ assertMember "E101 on backticked real/actually" E101_QuotationalAbuse pottsRealCodes
+            , assertMember "E305 after 2D unwrap" E305_UnlicensedVeridical pottsRealCodes
+            , assertNotMember "no E101 on the `real` type" E101_QuotationalAbuse (lintCodes legitRealTypeDoc)
+            , assertNotMember "no E305 on the `real` type" E305_UnlicensedVeridical (lintCodes legitRealTypeDoc)
+            ])
+
+     , testPure "strict.toml [lexicon] allow_idioms, allow_modifiers, and deny_veridicals customize E305" $
+         let customToml = T.unlines
+               [ "[lexicon]"
+               , "allow_idioms = [\"real dom\"]"
+               , "allow_modifiers = [\"genuine\"]"
+               , "deny_veridicals = [\"definitely\"]"
+               ]
+         in expectRight "parseStrictConfig custom veridical toml"
+              (\cfg ->
+                let runDoc txt = map diagCode (frDiagnostics (lintWithConfig cfg mockRepoSymbols txt))
+                in assertAll "custom lexicon E305"
+                     [ assertNotMember "allow_idioms real dom" E305_UnlicensedVeridical
+                         (runDoc "## UI\n`HttpRouter` updates the real dom.")
+                     , assertNotMember "allow_modifiers genuine" E305_UnlicensedVeridical
+                         (runDoc "## UI\n`HttpRouter` parses genuine payloads.")
+                     , assertMember "deny_veridicals definitely" E305_UnlicensedVeridical
+                         (runDoc "## UI\n`HttpRouter` definitely validates payloads.")
+                     ])
+              (parseStrictConfig "custom.toml" customToml)
+
+     , testIO "End-to-end self-check on STRICT's own README.md yields 0 diagnostics" $ do
+         ctxRes <- discoverProjectContext (Just ".") (Just "strict.toml") "README.md"
+         readmeTxt <- TE.decodeUtf8With lenientDecode <$> BS.readFile "README.md"
+         case ctxRes of
+           Left harvErr ->
+             pure (TestFail ("discoverProjectContext on repo root failed: " <> renderHarvesterError harvErr))
+           Right ProjectContext { pcConfig, pcSymbols } -> do
+             let readmeRep = analyzeDocument (defaultPipelineConfig { pcStrictConfig = pcConfig }) pcSymbols "README.md" readmeTxt
+                 diags     = frDiagnostics readmeRep
+             case diags of
+               [] -> pure TestPass
+               (firstDiag : moreDiags) -> do
+                 TIO.putStrLn "  [DEBUG] README.md diagnostics:"
+                 TIO.putStrLn (renderDiagnostics (defaultRenderOptions { roUseColor = False }) readmeTxt (firstDiag : moreDiags))
+                 pure (TestFail ("expected 0 diagnostics on README.md, got " <> T.pack (show (map diagCode diags))))
+     ]
+
+-- =============================================================================
 -- Directives, Auto-Fix & CLI Negative Tests
 -- =============================================================================
 
@@ -1941,5 +2107,6 @@ main = do
         <> harvesterRenderExplainNegativeTests
         <> syntaxAndParserNegativeTests
         <> discourseAndAllLintCodeTests
+        <> veridicalTclTests
         <> directivesAutoFixAndCliTests
     )

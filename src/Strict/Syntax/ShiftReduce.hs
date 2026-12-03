@@ -210,7 +210,7 @@ parseSentenceShiftReduceWith lexPol symTbl beamW toksNE =
       (status, diags) = case NE.nonEmpty distinctLFs of
         Just lfsNE ->
           ( SRParsed lfsNE termReason
-          , concatMap (dischargeClauseEffects . clfEffects) (sentenceClauses (NE.head lfsNE))
+          , dischargeSentenceEffects (NE.head lfsNE)
           )
         Nothing ->
           (SRNoParse termReason, [])

@@ -80,10 +80,12 @@ renderCat = \case
     in "(" <> renderCat res <> op <> renderCat arg <> ")"
   where
     modeSub = \case
-      Intersective       -> ""
-      SubsectiveGradable -> "grad"
-      EvaluativeSpeaker  -> "eval"
-      EvidentialQuant    -> "quant"
+      Intersective         -> ""
+      SubsectiveGradable   -> "grad"
+      EvaluativeSpeaker    -> "eval"
+      VeridicalModifier {} -> "verid"
+      EvidentialQuant      -> "quant"
+      PrivativeFoil        -> "foil"
 
 -- | Combinatory rule provenance tag (used by Eisner 1996 normal-form filter).
 data RuleTag
@@ -872,17 +874,33 @@ applyFunctor lexPol ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
       case drvSem argDrv of
         -- (b1) Nominal Modifier: (N/N) + N -> N   or   N + (N\N) -> N
         SemNom nom@NomSem { nsHeadLemma, nsSurface, nsStatus, nsSort, nsMods, nsAttaches } ->
-          let headQ       = resolveNominalQualia nsHeadLemma nsStatus nsSort
-              extraIdioms = lpAllowIdioms lexPol
-              tclOutcome  = justifyModifierTCLWith extraIdioms msSurface nsHeadLemma nsSort headQ msReqAnim (drvSpan fnDrv)
-              tclBag      = tclModOutcomeToBag tclOutcome
-              selBag      =
-                if isCoComposedIdiomWith extraIdioms msLemma nsHeadLemma
+          let headQ        = resolveNominalQualia nsHeadLemma nsStatus nsSort
+              extraIdioms  = lpAllowIdioms lexPol
+              tclOutcome   = justifyModifierTCLWith extraIdioms msSurface nsHeadLemma nsSort headQ msReqAnim (drvSpan fnDrv)
+              tclBag       = tclModOutcomeToBag tclOutcome
+              veridOutcome =
+                justifyVeridicalTCLWith
+                  extraIdioms
+                  msMode
+                  msLemma
+                  msSurface
+                  nsHeadLemma
+                  nsSurface
+                  nsSort
+                  headQ
+                  (drvSpan fnDrv)
+                  sp
+              veridBag     = tclVeridicalOutcomeToBag veridOutcome
+              isIdiom      =
+                isCoComposedIdiomWith extraIdioms msLemma nsHeadLemma
+                || isVeridicalCoComposedWith extraIdioms msLemma nsHeadLemma
+              selBag       =
+                if isIdiom
                   then emptyBag
                   else checkModSort fnDrv msSurface nsSurface nsSort msReqSort sp
-              oblBag      = mkModObligation msMode msSurface (drvSpan fnDrv) nsSurface sp msWitness
-              att         = ModAttachment msLemma nsHeadLemma AttachN
-              nom'        = nom
+              oblBag       = mkModObligation (LocusNominalAdj nsSurface) msMode msSurface (drvSpan fnDrv) sp msWitness
+              att          = ModAttachment msLemma nsHeadLemma AttachN
+              nom'         = nom
                 { nsSurface  = surf
                 , nsMods     = msLemma : nsMods
                 , nsAttaches = att : (msAttaches <> nsAttaches)
@@ -894,7 +912,7 @@ applyFunctor lexPol ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
                  , drvRule = ruleTag
                  , drvSpan = sp
                  , drvSurface = surf
-                 , drvEffects = bag0 <> tclBag <> selBag <> oblBag
+                 , drvEffects = bag0 <> tclBag <> veridBag <> selBag <> oblBag
                  }
              ]
         -- (b2) VP Modifier / Auxiliary: (VP/VP) + VP -> VP  or  VP + (VP\VP) -> VP
@@ -904,7 +922,7 @@ applyFunctor lexPol ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
                 Just PolNeg -> flipPolarity vpPolarity
                 Just PolPos -> vpPolarity
                 Nothing     -> vpPolarity
-              oblBag = mkModObligation msMode msSurface (drvSpan fnDrv) vpPredSurface sp msWitness
+              oblBag = mkModObligation (LocusVerbalOrClausal vpPredSurface) msMode msSurface (drvSpan fnDrv) sp msWitness
               obls'  = case msOblique of
                 Just obl -> obl : vpObliques
                 Nothing  -> vpObliques
@@ -931,14 +949,59 @@ applyFunctor lexPol ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
                  , drvEffects = bag0 <> oblBag
                  }
              ]
+        -- (b3) Adjectival Intensifier: ((N/N)/(N/N)) + (N/N) -> (N/N)
+        --      Preserves inner adjective's head lemma, sort restriction, and mode
+        --      while recording the outer intensifier's coeffect obligation.
+        SemMod m2@ModSem
+          { msLemma      = m2Lemma
+          , msSurface    = m2Surface
+          , msReqAnim    = m2ReqAnim
+          , msPolarity   = m2Polarity
+          , msPrecondAdj = m2PrecondAdj
+          , msAttaches   = m2Attaches
+          } ->
+          let oblBag = mkModObligation (LocusVerbalOrClausal m2Surface) msMode msSurface (drvSpan fnDrv) sp msWitness
+              att    = ModAttachment msLemma m2Lemma AttachN
+              m2'    = m2
+                { msSurface    = surf
+                , msReqAnim    = max msReqAnim m2ReqAnim
+                , msPolarity   = mergeOptionalPolarity msPolarity m2Polarity
+                , msPrecondAdj = msPrecondAdj || m2PrecondAdj
+                , msAttaches   = att : (msAttaches <> m2Attaches)
+                }
+          in [ Deriv
+                 { drvCat = drvCat argDrv
+                 , drvSem = SemMod m2'
+                 , drvRule = ruleTag
+                 , drvSpan = sp
+                 , drvSurface = surf
+                 , drvEffects = bag0 <> oblBag
+                 }
+             ]
+        -- (b4) Clausal Adverbial / Preposed Contrastive PP: (S/S) + S -> S
+        SemSent sent0 ->
+          let oblBag = mkModObligation (LocusVerbalOrClausal "<clause>") msMode msSurface (drvSpan fnDrv) sp msWitness
+              sent1  = case msOblique of
+                Just oblPair
+                  | fst oblPair == "unlike" -> attachRhetorical RContrast sent0
+                  | otherwise               -> sent0
+                Nothing -> sent0
+              sentFinal = attachEffectsToSentence (bag0 <> oblBag) sent1
+          in [ Deriv
+                 { drvCat = CatS
+                 , drvSem = SemSent sentFinal
+                 , drvRule = ruleTag
+                 , drvSpan = sp
+                 , drvSurface = surf
+                 , drvEffects = emptyBag
+                 }
+             ]
         SemNP {}           -> []
         SemDet {}          -> []
-        SemMod {}          -> []
         SemTrans {}        -> []
         SemCopulaAdj {}    -> []
         SemPrep {}         -> []
         SemGerund {}       -> []
-        SemSent {}         -> []
         SemDiscourseMod {} -> []
         SemCondSub {}      -> []
         SemSentMod {}      -> []
@@ -968,10 +1031,12 @@ applyFunctor lexPol ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
                   Deictic {}         -> quantFallback
                   OpenTerm {}        -> quantFallback
             quantFallback = case pMode of
-              EvidentialQuant    -> Just (WQuantitative surf sp)
-              Intersective       -> Nothing
-              SubsectiveGradable -> Nothing
-              EvaluativeSpeaker  -> Nothing
+              EvidentialQuant      -> Just (WQuantitative surf sp)
+              Intersective         -> Nothing
+              SubsectiveGradable   -> Nothing
+              EvaluativeSpeaker    -> Nothing
+              VeridicalModifier {} -> Nothing
+              PrivativeFoil        -> Nothing
             modSem = ModSem
               { msLemma      = prepLemma <> ":" <> entityCanonicalKey ent
               , msSurface    = surf
@@ -1106,7 +1171,7 @@ applyFunctor lexPol ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
               Just PolNeg -> flipPolarity copPol
               Just PolPos -> copPol
               Nothing     -> copPol
-            oblBag = mkModObligation msMode msSurface (drvSpan argDrv) "<subject>" sp msWitness
+            oblBag = mkModObligation LocusPredicativeAdj msMode msSurface (drvSpan argDrv) sp msWitness
             vpSem = VPSem
               { vpPredLemma     = "be:" <> msLemma
               , vpPredSurface   = msSurface
@@ -1450,6 +1515,7 @@ witnessIsSpecific = \case
     WAsymptotic {}     -> True
     WMechanistic {}    -> True
     WConcreteSymbol {} -> True
+    WPrivativeFoil {}  -> False
 
 isGroundedFaultStatus :: RefStatus -> Bool
 isGroundedFaultStatus = \case
@@ -1521,7 +1587,7 @@ composeFunctors ruleTag dir _mOuter mInner xCat zCat outerDrv innerDrv sp surf b
                 Just PolNeg -> flipPolarity vpPolarity
                 Just PolPos -> vpPolarity
                 Nothing     -> vpPolarity
-              oblBag = mkModObligation (msMode m1) (msSurface m1) (drvSpan outerDrv) vpPredSurface sp (msWitness m1)
+              oblBag = mkModObligation (LocusVerbalOrClausal vpPredSurface) (msMode m1) (msSurface m1) (drvSpan outerDrv) sp (msWitness m1)
               obls'  = case msOblique m1 of
                 Just obl -> obl : vpObliques
                 Nothing  -> vpObliques
@@ -1549,19 +1615,20 @@ composeFunctors ruleTag dir _mOuter mInner xCat zCat outerDrv innerDrv sp surf b
                  }
              ]
 
-        -- (VP/VP) + ((S\NP)/(N/N)) -> (S\NP)/(N/N)   (e.g. "is not", "will be")
+        -- (VP/VP) + ((S\NP)/(N/N)) -> (S\NP)/(N/N)   (e.g. "is not", "will be", "really is")
         SemCopulaAdj copPol ->
           let pol' = case msPolarity m1 of
                 Just PolNeg -> flipPolarity copPol
                 Just PolPos -> copPol
                 Nothing     -> copPol
+              obl1 = mkModObligation (LocusVerbalOrClausal "be") (msMode m1) (msSurface m1) (drvSpan outerDrv) sp (msWitness m1)
           in [ Deriv
                  { drvCat = Slash dir mInner xCat zCat
                  , drvSem = SemCopulaAdj pol'
                  , drvRule = ruleTag
                  , drvSpan = sp
                  , drvSurface = surf
-                 , drvEffects = bag0
+                 , drvEffects = bag0 <> obl1
                  }
              ]
 
@@ -1570,7 +1637,7 @@ composeFunctors ruleTag dir _mOuter mInner xCat zCat outerDrv innerDrv sp surf b
         -- while raw CKY explores it, letting us measure exact spurious ambiguity!
         SemMod m2 ->
           let combinedMode = mergeCollocModes (msMode m1) (msMode m2)
-              obl1 = mkModObligation (msMode m1) (msSurface m1) (drvSpan outerDrv) (msSurface m2) sp (msWitness m1)
+              obl1 = mkModObligation (LocusVerbalOrClausal (msSurface m2)) (msMode m1) (msSurface m1) (drvSpan outerDrv) sp (msWitness m1)
               mComp = m2
                 { msLemma      = msLemma m1 <> "+" <> msLemma m2
                 , msSurface    = surf
@@ -1609,7 +1676,7 @@ composeFunctors ruleTag dir _mOuter mInner xCat zCat outerDrv innerDrv sp surf b
     -- (NP/N) + (N/N) -> NP/N  (Determiner + Adjective composition in raw CKY!)
     SemDet detSurf mPol mDeic -> case drvSem innerDrv of
       SemMod m2 ->
-        let obl2 = mkModObligation (msMode m2) (msSurface m2) (drvSpan innerDrv) "<nominal>" sp (msWitness m2)
+        let obl2 = mkModObligation (LocusVerbalOrClausal "<nominal>") (msMode m2) (msSurface m2) (drvSpan innerDrv) sp (msWitness m2)
             pol' = if msPrecondAdj m2 then Just PolNeg else mPol
         in [ Deriv
                { drvCat = Slash dir mInner xCat zCat
@@ -1655,26 +1722,22 @@ composeFunctors ruleTag dir _mOuter mInner xCat zCat outerDrv innerDrv sp surf b
     SemAliasBind       -> []
     SemBindPart {}     -> []
 
+-- | Explicit priority rank of 'CollocMode' values for harmonic composition.
+collocPriority :: CollocMode -> Int
+collocPriority = \case
+  Intersective                       -> 0
+  PrivativeFoil                      -> 1
+  EvidentialQuant                    -> 2
+  SubsectiveGradable                 -> 3
+  EvaluativeSpeaker                  -> 4
+  VeridicalModifier VeridicalTrouser -> 5
+  VeridicalModifier VeridicalVerum   -> 6
+
 -- | Exhaustive merge of collocation modes following the strict lattice priority:
--- @EvaluativeSpeaker > SubsectiveGradable > EvidentialQuant > Intersective@.
+-- @VeridicalVerum > VeridicalTrouser > EvaluativeSpeaker > SubsectiveGradable > EvidentialQuant > PrivativeFoil > Intersective@.
 mergeCollocModes :: CollocMode -> CollocMode -> CollocMode
-mergeCollocModes m1 m2 = case (m1, m2) of
-  (EvaluativeSpeaker,  EvaluativeSpeaker)  -> EvaluativeSpeaker
-  (EvaluativeSpeaker,  SubsectiveGradable) -> EvaluativeSpeaker
-  (EvaluativeSpeaker,  EvidentialQuant)    -> EvaluativeSpeaker
-  (EvaluativeSpeaker,  Intersective)       -> EvaluativeSpeaker
-  (SubsectiveGradable, EvaluativeSpeaker)  -> EvaluativeSpeaker
-  (SubsectiveGradable, SubsectiveGradable) -> SubsectiveGradable
-  (SubsectiveGradable, EvidentialQuant)    -> SubsectiveGradable
-  (SubsectiveGradable, Intersective)       -> SubsectiveGradable
-  (EvidentialQuant,    EvaluativeSpeaker)  -> EvaluativeSpeaker
-  (EvidentialQuant,    SubsectiveGradable) -> SubsectiveGradable
-  (EvidentialQuant,    EvidentialQuant)    -> EvidentialQuant
-  (EvidentialQuant,    Intersective)       -> EvidentialQuant
-  (Intersective,       EvaluativeSpeaker)  -> EvaluativeSpeaker
-  (Intersective,       SubsectiveGradable) -> SubsectiveGradable
-  (Intersective,       EvidentialQuant)    -> EvidentialQuant
-  (Intersective,       Intersective)       -> Intersective
+mergeCollocModes m1 m2 =
+  if collocPriority m1 >= collocPriority m2 then m1 else m2
 
 -- | Exhaustive merge of optional modifier polarity flags.
 mergeOptionalPolarity :: Maybe Polarity -> Maybe Polarity -> Maybe Polarity
@@ -1698,33 +1761,59 @@ attachRhetorical rel = \case
   SentCoord cs@CoordSentence { csLeft } ->
     SentCoord (cs { csLeft = attachRhetorical rel csLeft })
 
+attachEffectsToSentence :: CoeffectBag -> SentenceLF -> SentenceLF
+attachEffectsToSentence extraBag = \case
+  SentSimplex c ->
+    SentSimplex (c { clfEffects = extraBag <> clfEffects c })
+  SentDuplexCond dc@DuplexCond { dcConsequent } ->
+    SentDuplexCond (dc { dcConsequent = dcConsequent { clfEffects = extraBag <> clfEffects dcConsequent } })
+  SentCoord cs@CoordSentence { csLeft } ->
+    SentCoord (cs { csLeft = attachEffectsToSentence extraBag csLeft })
+
+-- | Syntactic locus of modifier application, distinguishing nominal modification
+-- (whose veridical presuppositions are discharged through 'justifyVeridicalTCLWith')
+-- from predicative copular complements and verbal/clausal modification.
+data ObligationLocus
+  = LocusNominalAdj !Text
+  | LocusPredicativeAdj
+  | LocusVerbalOrClausal !Text
+  deriving stock (Eq, Show)
+
 mkModObligation
-  :: CollocMode
+  :: ObligationLocus
+  -> CollocMode
   -> Text
   -> Span
-  -> Text
   -> Span
   -> Maybe Witness
   -> CoeffectBag
-mkModObligation mode modSurf modSp headSurf fullSp mWit =
-  let witBag = maybe emptyBag emitWitness mWit
+mkModObligation locus mode modSurf modSp fullSp mWit =
+  let headSurf = case locus of
+        LocusNominalAdj nSurf  -> nSurf
+        LocusPredicativeAdj    -> "<subject>"
+        LocusVerbalOrClausal t -> t
+      witBag = maybe emptyBag emitWitness mWit
   in witBag <> case mode of
        EvaluativeSpeaker ->
-         emitObligation NeedEvaluativeWitness
-           { oblModifier = modSurf
-           , oblModSpan  = modSp
-           , oblHeadText = headSurf
-           , oblFullSpan = fullSp
-           }
+         emitObligation (NeedEvaluativeWitness modSurf modSp headSurf fullSp)
        SubsectiveGradable ->
-         emitObligation NeedMeasureWitness
-           { oblModifier = modSurf
-           , oblModSpan  = modSp
-           , oblHeadText = headSurf
-           , oblFullSpan = fullSp
-           }
+         emitObligation (NeedMeasureWitness modSurf modSp headSurf fullSp)
+       VeridicalModifier vk -> case locus of
+         LocusNominalAdj {} ->
+           emptyBag
+         LocusPredicativeAdj -> case vk of
+           VeridicalTrouser ->
+             emitObligation (NeedVeridicalFoil modSurf modSp VeridicalPredicative fullSp)
+           VeridicalVerum ->
+             emitObligation (NeedVeridicalVerum modSurf modSp headSurf fullSp)
+         LocusVerbalOrClausal targetTxt -> case vk of
+           VeridicalTrouser ->
+             emitObligation (NeedVeridicalVerum modSurf modSp targetTxt fullSp)
+           VeridicalVerum ->
+             emitObligation (NeedVeridicalVerum modSurf modSp targetTxt fullSp)
        Intersective    -> emptyBag
        EvidentialQuant -> emptyBag
+       PrivativeFoil   -> emptyBag
 
 -- | Check selectional sort subsumption / Pustejovsky coercion for modifier attachment.
 checkModSort

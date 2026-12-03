@@ -29,11 +29,14 @@ module Strict.Semantics.LogicalForm
   , CoordSentence (..)
   , SentenceLF (..)
   , sentenceClauses
+  , dischargeSentenceEffects
+  , dischargeSentenceEffectsWithFoils
   , SemSig (..)
   , sentenceSemSig
   ) where
 
 import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.List.NonEmpty as NE
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -283,6 +286,20 @@ sentenceClauses = \case
     dcPremise :| [dcConsequent]
   SentCoord CoordSentence { csLeft, csRight } ->
     sentenceClauses csLeft <> sentenceClauses csRight
+
+-- | Discharge coeffect obligations across all clauses of a 'SentenceLF',
+-- pooling 'WPrivativeFoil' contrast witnesses across sister clauses while
+-- keeping quantitative and mechanistic witnesses strictly clause-local.
+dischargeSentenceEffects :: SentenceLF -> [Diagnostic]
+dischargeSentenceEffects = dischargeSentenceEffectsWithFoils []
+
+-- | Variant of 'dischargeSentenceEffects' accepting additional sentence-level
+-- privative foil witnesses (used during fragment chunk recovery).
+dischargeSentenceEffectsWithFoils :: [Witness] -> SentenceLF -> [Diagnostic]
+dischargeSentenceEffectsWithFoils extraFoils sLF =
+  let clauses      = NE.toList (sentenceClauses sLF)
+      pooledFoils  = extraFoils <> concatMap (extractPrivativeFoils . clfEffects) clauses
+  in concatMap (dischargeClauseEffectsWithFoils pooledFoils . clfEffects) clauses
 
 -- | Alpha-normalized denotational signature of a sentence derivation.
 -- Used by the normal-form chart parser to quotient out spurious categorial

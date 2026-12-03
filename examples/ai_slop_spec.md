@@ -25,4 +25,5 @@ The asynchronous integer enters the seamless pipeline.
 
 A directory holds files.
 The `server` `sends` `responses` `seamlessly` to `HttpRouter`s.
+`HttpRouter` actually performs real checks on a real symbol.
 `RingBuffer` allocates bytes.

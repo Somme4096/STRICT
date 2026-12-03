@@ -384,6 +384,7 @@ fuseMultiwordExpressions = \case
         , ("in", "particular")
         , ("known", "as")
         , ("other", "than")
+        , ("bona", "fide")
         ] ->
         let sp = mergeSpan (tokSpan t1) (tokSpan t2)
             sf = tokSurface t1 <> " " <> tokSurface t2
@@ -676,23 +677,44 @@ supertagTokenWith lexPol symTbl Token { tokSurface, tokLower, tokKind, tokFocuse
       | Just prepSpecs <- lookupPreposition tokLower ->
           [ lexDeriv cat sem emptyBag | (cat, sem) <- prepSpecs ]
 
-      -- 9. Lexical Modifiers (Evaluative vs SubsectiveGradable vs Intersective + TCL Animacy!)
+      -- 9. Lexical Modifiers (Evaluative vs SubsectiveGradable vs Veridical vs Intersective + TCL Animacy!)
       | Just AdjEntry { adjMode, adjReqSort, adjReqAnim, adjIsPrecond } <- lookupAdjectiveWith lexPol tokLower ->
-          let m      = plainMod tokLower adjMode adjReqSort adjReqAnim Nothing adjIsPrecond Nothing
-              adjDrv = lexDeriv (Slash Fwd (SlashMeta adjMode adjReqSort) (CatN adjReqSort) (CatN adjReqSort)) (SemMod m) emptyBag
-              -- Dual-category technical noun/adjective ("binary": `binary payload` vs `the original binary`)
+          let foilWit = case adjMode of
+                PrivativeFoil       -> Just (WPrivativeFoil tokSurface tokSpan)
+                Intersective        -> Nothing
+                SubsectiveGradable  -> Nothing
+                EvaluativeSpeaker   -> Nothing
+                VeridicalModifier {} -> Nothing
+                EvidentialQuant     -> Nothing
+              foilBag = maybe emptyBag emitWitness foilWit
+              m       = plainMod tokLower adjMode adjReqSort adjReqAnim Nothing adjIsPrecond foilWit
+              adjDrv  = lexDeriv (Slash Fwd (SlashMeta adjMode adjReqSort) (CatN adjReqSort) (CatN adjReqSort)) (SemMod m) foilBag
+              -- Dual-category technical noun/adjective ("binary", plus privative foil nouns "mock", "stub", "dummy", "fake", "placeholder", "sandbox")
               dualNom =
                 [ d
-                | tokLower == "binary"
+                | tokLower `elem` ["binary", "mock", "stub", "dummy", "fake", "placeholder", "sandbox"]
                 , d <- openClassSupertagsWith lexPol symTbl tokSurface tokLower tokFocused tokSpan
                 ]
           in adjDrv : dualNom
 
       | Just AdvEntry { advMode, advReqSort, advReqAnim } <- lookupAdverbWith lexPol tokLower ->
-          let m = plainMod tokLower advMode advReqSort advReqAnim Nothing False Nothing
+          let m      = plainMod tokLower advMode advReqSort advReqAnim Nothing False Nothing
+              adjCat = Slash Fwd (plainSlash TopSort) (CatN TopSort) (CatN TopSort)
+              verumExtras = case advMode of
+                VeridicalModifier VeridicalVerum ->
+                  [ lexDeriv (Slash Fwd (SlashMeta advMode advReqSort) adjCat adjCat) (SemMod m) emptyBag
+                  , lexDeriv (Slash Fwd (SlashMeta advMode advReqSort) CatS CatS) (SemMod m) emptyBag
+                  ]
+                VeridicalModifier VeridicalTrouser -> []
+                Intersective       -> []
+                SubsectiveGradable -> []
+                EvaluativeSpeaker  -> []
+                EvidentialQuant    -> []
+                PrivativeFoil      -> []
           in [ lexDeriv (Slash Fwd (SlashMeta advMode advReqSort) vpCat vpCat) (SemMod m) emptyBag
              , lexDeriv (Slash Bwd (SlashMeta advMode advReqSort) vpCat vpCat) (SemMod m) emptyBag
              ]
+             <> verumExtras
 
       -- 10. Known Verbs (Transitive / Intransitive frames with selectional sorts & TCL animacy)
       | Just vEntries <- lookupVerbFramesWith lexPol tokLower tokSurface focMark tokSpan ->
@@ -880,22 +902,36 @@ prepositionMap = Map.fromList $
     )
   | p <- ["with", "for", "from", "on", "without", "other than"]
   ]
+  <>
+  -- Contrastive prepositions ("unlike": sentence-initial `Unlike a mock token, S` or VP-adjunct `VP unlike NP`)
+  [ ( "unlike"
+    , [ ( Slash Fwd (plainSlash TopSort) (Slash Fwd (plainSlash TopSort) CatS CatS) (CatNP TopSort)
+        , SemPrep "unlike" Intersective TopSort False
+        )
+      , ( Slash Fwd (plainSlash TopSort) (Slash Bwd (plainSlash TopSort) vpCat vpCat) (CatNP TopSort)
+        , SemPrep "unlike" Intersective TopSort False
+        )
+      ]
+    )
+  ]
 
 lookupPreposition :: Text -> Maybe [(Cat, SemVal)]
 lookupPreposition w = Map.lookup w prepositionMap
 
 -- | Policy-aware adjective lookup honoring `[lexicon]` allow/deny modifiers.
 lookupAdjectiveWith :: LexiconPolicy -> Text -> Maybe AdjEntry
-lookupAdjectiveWith LexiconPolicy { lpAllowModifiers, lpDenyEvaluatives } w =
+lookupAdjectiveWith LexiconPolicy { lpAllowModifiers, lpDenyEvaluatives, lpDenyVeridicals } w =
   let mBase = lookupAdjective w
       isJustAdj = case mBase of
         Just {} -> True
         Nothing -> False
   in if (isJustAdj || not ("ly" `T.isSuffixOf` w)) && Set.member w lpAllowModifiers
        then Just (AdjEntry Intersective TopSort AnimInanimatePassive False)
-       else if (isJustAdj || not ("ly" `T.isSuffixOf` w)) && Set.member w lpDenyEvaluatives
-         then Just (AdjEntry EvaluativeSpeaker TopSort AnimInanimatePassive False)
-         else mBase
+       else if (isJustAdj || not ("ly" `T.isSuffixOf` w)) && Set.member w lpDenyVeridicals
+         then Just (AdjEntry (VeridicalModifier VeridicalTrouser) TopSort AnimInanimatePassive False)
+         else if (isJustAdj || not ("ly" `T.isSuffixOf` w)) && Set.member w lpDenyEvaluatives
+           then Just (AdjEntry EvaluativeSpeaker TopSort AnimInanimatePassive False)
+           else mBase
 
 adjectiveMap :: Map Text AdjEntry
 adjectiveMap = Map.fromList $
@@ -922,7 +958,24 @@ adjectiveMap = Map.fromList $
       ]
   ]
   <>
-  -- 2. Subsective Relative-Gradable Modifiers (Mode = SubsectiveGradable; Kennedy 2007)
+  -- 1b. Veridical / Trouser-Word Authenticity Modifiers (Austin 1962, Partee 2010, Del Pinal 2015)
+  [ (w, AdjEntry (VeridicalModifier VeridicalTrouser) TopSort AnimInanimatePassive False)
+  | w <-
+      [ "real", "actual", "genuine", "authentic", "legitimate"
+      , "bona fide", "real-world"
+      ]
+  ]
+  <>
+  -- 1c. Privative / Simulated Contrast Foils (license VeridicalTrouser modifiers in sentence!)
+  [ (w, AdjEntry PrivativeFoil TopSort AnimInanimatePassive False)
+  | w <-
+      [ "mock", "fake", "stub", "dummy", "simulated", "synthetic"
+      , "virtual", "emulated", "counterfeit", "in-memory", "dry-run"
+      , "placeholder", "sandbox"
+      ]
+  ]
+  <>
+  -- 2. Subsective Relative-Gradable Modifiers (Mode = SubsectiveGradable, Kennedy 2007)
   [ (w, AdjEntry SubsectiveGradable TopSort AnimInanimatePassive False)
   | w <-
       [ "fast", "quick", "rapid", "lightweight", "compact", "tiny", "small"
@@ -972,7 +1025,7 @@ adjectiveMap = Map.fromList $
       , "complex", "contrastive", "verified", "grounded", "configured"
       , "weighted", "statistical", "heuristic", "active", "analytical"
       , "monolithic", "monotonic", "quantitative", "mechanistic", "primary"
-      , "academic", "bibliographic", "closed-world"
+      , "academic", "bibliographic", "closed-world", "real-time"
       ]
   ]
 
@@ -998,6 +1051,14 @@ explicitAdverbMap = Map.fromList $
       ]
   ]
   <>
+  -- Epistemic conversational certainty / VERUM adverbs (Romero & Han 2004)
+  [ (w, AdvEntry (VeridicalModifier VeridicalVerum) TopSort AnimInanimatePassive)
+  | w <-
+      [ "really", "actually", "genuinely", "truly", "literally"
+      , "authentically", "legitimately", "undeniably", "unquestionably"
+      ]
+  ]
+  <>
   [ (w, AdvEntry SubsectiveGradable TopSort AnimInanimatePassive)
   | w <- ["quickly", "rapidly", "efficiently", "compactly", "lightly"]
   ]
@@ -1015,24 +1076,36 @@ explicitAdverbMap = Map.fromList $
   ]
 
 lookupAdverbWith :: LexiconPolicy -> Text -> Maybe AdvEntry
-lookupAdverbWith lp@LexiconPolicy { lpAllowModifiers, lpDenyEvaluatives } w
+lookupAdverbWith lp@LexiconPolicy { lpAllowModifiers, lpDenyEvaluatives, lpDenyVeridicals } w
   | Set.member w lpAllowModifiers =
       Just (AdvEntry Intersective TopSort AnimInanimatePassive)
+  | Set.member w lpDenyVeridicals =
+      Just (AdvEntry (VeridicalModifier VeridicalVerum) TopSort AnimInanimatePassive)
   | Set.member w lpDenyEvaluatives =
       Just (AdvEntry EvaluativeSpeaker TopSort AnimInanimatePassive)
   | "ly" `T.isSuffixOf` w && T.length w > 4 =
       let stem = T.dropEnd 2 w
       in if Set.member stem lpAllowModifiers
            then Just (AdvEntry Intersective TopSort AnimInanimatePassive)
-           else if Set.member stem lpDenyEvaluatives
-             then Just (AdvEntry EvaluativeSpeaker TopSort AnimInanimatePassive)
-             else case Map.lookup w explicitAdverbMap of
-               Just entry -> Just entry
-               Nothing -> case lookupAdjectiveWith lp stem of
-                 Just AdjEntry { adjMode, adjReqAnim } ->
-                   Just (AdvEntry adjMode TopSort adjReqAnim)
-                 Nothing ->
-                   Just (AdvEntry EvaluativeSpeaker TopSort AnimInanimatePassive)
+           else if Set.member stem lpDenyVeridicals
+             then Just (AdvEntry (VeridicalModifier VeridicalVerum) TopSort AnimInanimatePassive)
+             else if Set.member stem lpDenyEvaluatives
+               then Just (AdvEntry EvaluativeSpeaker TopSort AnimInanimatePassive)
+               else case Map.lookup w explicitAdverbMap of
+                 Just entry -> Just entry
+                 Nothing -> case lookupAdjectiveWith lp stem of
+                   Just AdjEntry { adjMode, adjReqAnim } ->
+                     let derivedMode = case adjMode of
+                           VeridicalModifier VeridicalTrouser -> VeridicalModifier VeridicalVerum
+                           VeridicalModifier VeridicalVerum   -> VeridicalModifier VeridicalVerum
+                           Intersective                       -> Intersective
+                           SubsectiveGradable                 -> SubsectiveGradable
+                           EvaluativeSpeaker                  -> EvaluativeSpeaker
+                           EvidentialQuant                    -> EvidentialQuant
+                           PrivativeFoil                      -> PrivativeFoil
+                     in Just (AdvEntry derivedMode TopSort adjReqAnim)
+                   Nothing ->
+                     Just (AdvEntry EvaluativeSpeaker TopSort AnimInanimatePassive)
   | otherwise = Map.lookup w explicitAdverbMap
 
 lookupAdverb :: Text -> Maybe AdvEntry
@@ -1185,6 +1258,11 @@ verbEntryMap = Map.fromList
       , VerbEntry "suppress"   Component AnimTeleoAutomaton   (ValTransitive TopSort)     False
       , VerbEntry "discard"    Component AnimTeleoAutomaton   (ValTransitive Data)        False
       , VerbEntry "query"      Component AnimTeleoAutomaton   (ValTransitive TopSort)     False
+      , VerbEntry "perform"    Component AnimTeleoAutomaton   (ValTransitive TopSort)     False
+      , VerbEntry "collect"    Component AnimTeleoAutomaton   (ValTransitive TopSort)     False
+      , VerbEntry "scan"       Component AnimTeleoAutomaton   (ValTransitive TopSort)     False
+      , VerbEntry "replace"    Component AnimTeleoAutomaton   (ValTransitive TopSort)     False
+      , VerbEntry "compare"    Component AnimTeleoAutomaton   (ValTransitive TopSort)     False
       , VerbEntry "communicate" Component AnimTeleoAutomaton  ValIntransitive             False
 
       -- D. Stative / Constitutive / Representational / Lifecycle Verbs (AnimInanimatePassive!)
@@ -1262,9 +1340,13 @@ openClassSupertagsWith lexPol symTbl surf low isFoc sp =
         , entSpan      = sp
         }
       -- Bare plural / mass / proper-identifier NP reading alongside N bar
+      foilNomBag =
+        if sing `elem` ["mock", "stub", "dummy", "fake", "placeholder", "sandbox"]
+          then emitWitness (WPrivativeFoil surf sp)
+          else emptyBag
       nomDerivs =
-        Deriv (CatN nSort) (SemNom nom) RLex sp surf emptyBag
-        : [ Deriv (CatNP nSort) (SemNP ent False []) RLex sp surf emptyBag
+        Deriv (CatN nSort) (SemNom nom) RLex sp surf foilNomBag
+        : [ Deriv (CatNP nSort) (SemNP ent False []) RLex sp surf foilNomBag
           | canBeBareNP
           ]
       -- Gerunds ("retrying", "parsing") after instrumental "by" -> Process NP!

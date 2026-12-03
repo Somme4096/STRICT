@@ -28,6 +28,9 @@ module Strict.Semantics.Sort
   , DeicticKind (..)
   , RefStatus (..)
   , isGroundedOrPrim
+  , VeridicalKind (..)
+  , AttributiveVeridicalTarget (..)
+  , VeridicalTarget (..)
   , CollocMode (..)
   , Witness (..)
   , Obligation (..)
@@ -39,9 +42,13 @@ module Strict.Semantics.Sort
   , EffectPhase (..)
   , CoeffectState (..)
   , WitnessStrength (..)
+  , FoilWitnessState (..)
   , classifyWitnesses
+  , classifyPrivativeFoils
+  , extractPrivativeFoils
   , dischargeCoeffects
   , dischargeClauseEffects
+  , dischargeClauseEffectsWithFoils
   ) where
 
 import Data.Foldable (find)
@@ -300,7 +307,37 @@ isGroundedOrPrim = \case
   Deictic {}         -> False
   OpenTerm {}        -> False
 
--- | Semantic modification / collocation mode \mu (Kamp & Partee 1995; Kennedy 2007).
+-- | Semantic subclass of veridical and validity-emphasis modifiers.
+data VeridicalKind
+  = VeridicalTrouser
+    -- ^ Austin (1962), Partee (2010), and Del Pinal (2015) trouser-word
+    -- authenticity modifier ("real", "actual", "genuine", "authentic",
+    -- "legitimate", "bona fide", "real-world"). Licensed only by GL/TCL
+    -- co-composition or an explicit privative foil in the sentence.
+  | VeridicalVerum
+    -- ^ Romero & Han (2004) epistemic certainty intensifier ("really",
+    -- "actually", "genuinely", "truly", "literally", "authentically",
+    -- "legitimately", "undeniably", "unquestionably"). Redundant over
+    -- declarative technical assertions.
+  deriving stock (Eq, Ord, Enum, Bounded, Show)
+
+-- | Nominal head metadata captured at an attributive 'VeridicalTrouser' site.
+data AttributiveVeridicalTarget = AttributiveVeridicalTarget
+  { avtHeadSurface :: !Text
+  , avtHeadLemma   :: !Text
+  , avtHeadSort    :: !OntoSort
+  , avtFormalQual  :: !OntoSort
+  }
+  deriving stock (Eq, Ord, Show)
+
+-- | Syntactic attachment locus of a 'VeridicalTrouser' modifier, governing
+-- diagnostic explanation and rewrite safety.
+data VeridicalTarget
+  = VeridicalAttributive !AttributiveVeridicalTarget
+  | VeridicalPredicative
+  deriving stock (Eq, Ord, Show)
+
+-- | Semantic modification / collocation mode \mu (Kamp & Partee 1995, Kennedy 2007).
 data CollocMode
   = Intersective
     -- ^ Extensional predicate conjunction \lambda P \lambda x. P(x) \wedge M(x). Zero obligation.
@@ -310,9 +347,15 @@ data CollocMode
   | EvaluativeSpeaker
     -- ^ Intensional speaker-attitude / promotional modifier ("robust", "seamless",
     -- "gracefully", "clean", "effortlessly"). Emits NeedEvaluativeWitness.
+  | VeridicalModifier !VeridicalKind
+    -- ^ Trouser-word ontological validity or epistemic VERUM emphasis ("real",
+    -- "actual", "genuine", "really", "actually", "truly", "literally").
   | EvidentialQuant
     -- ^ Measure phrase, asymptotic complexity, or concrete protocol bound.
     -- Supplies a Witness to discharge open obligations in the governing clause.
+  | PrivativeFoil
+    -- ^ Counterfeit, simulated, or stub domain-expanding modifier ("mock", "fake",
+    -- "stub", "dummy", "simulated", "synthetic", "virtual"). Supplies WPrivativeFoil.
   deriving stock (Eq, Ord, Show)
 
 -- | Concrete evidential witnesses capable of discharging modifier coeffects.
@@ -321,23 +364,20 @@ data Witness
   | WAsymptotic !Text !Span     -- ^ Complexity bound ("O(1)", "O(n log n)")
   | WMechanistic !Text !Span    -- ^ Instrumental "by/via + grounded mechanism" adjunct
   | WConcreteSymbol !SymbolId !Span -- ^ Inline code or grounded fault/type witness
+  | WPrivativeFoil !Text !Span  -- ^ Privative contrast foil ("mock", "stub", "virtual", "fake")
   deriving stock (Eq, Ord, Show)
 
 -- | Unpaid proof obligations emitted by non-intersective modifiers during
 -- bottom-up categorial composition.
 data Obligation
-  = NeedEvaluativeWitness
-      { oblModifier :: !Text
-      , oblModSpan  :: !Span
-      , oblHeadText :: !Text
-      , oblFullSpan :: !Span
-      }
-  | NeedMeasureWitness
-      { oblModifier :: !Text
-      , oblModSpan  :: !Span
-      , oblHeadText :: !Text
-      , oblFullSpan :: !Span
-      }
+  = NeedEvaluativeWitness !Text !Span !Text !Span
+    -- ^ Modifier surface, modifier span, head text, combined span.
+  | NeedMeasureWitness !Text !Span !Text !Span
+    -- ^ Modifier surface, modifier span, head text, combined span.
+  | NeedVeridicalFoil !Text !Span !VeridicalTarget !Span
+    -- ^ Modifier surface, modifier span, veridical target locus, combined span.
+  | NeedVeridicalVerum !Text !Span !Text !Span
+    -- ^ Modifier surface, modifier span, modified target text, combined span.
   deriving stock (Eq, Ord, Show)
 
 -- | Commutative monoid of coeffects and local diagnostics threaded through
@@ -387,7 +427,16 @@ data WitnessStrength
   | QuantitativeCapable !(NonEmpty Witness)
   deriving stock (Eq, Show)
 
+-- | Explicit presence or absence of privative/counterfeit contrast foils
+-- ("mock", "fake", "stub", "simulated", "virtual") in a clause or sentence.
+data FoilWitnessState
+  = NoPrivativeFoil
+  | HasPrivativeFoil !(NonEmpty Witness)
+  deriving stock (Eq, Show)
+
 -- | Classify a clause's witness bag into its evidential 'WitnessStrength'.
+-- Note that 'WPrivativeFoil' is orthogonal and never discharges evaluative or
+-- gradable obligations.
 classifyWitnesses :: [Witness] -> WitnessStrength
 classifyWitnesses ws =
   let (quants, mechs) = foldr partitionWitness ([], []) ws
@@ -402,13 +451,35 @@ classifyWitnesses ws =
       WAsymptotic {}     -> (w : qs, ms)
       WMechanistic {}    -> (qs, w : ms)
       WConcreteSymbol {} -> (qs, w : ms)
+      WPrivativeFoil {}  -> (qs, ms)
+
+-- | Extract only 'WPrivativeFoil' witnesses from a 'CoeffectBag'.
+extractPrivativeFoils :: CoeffectBag -> [Witness]
+extractPrivativeFoils CoeffectBag { bagWitnesses } =
+  filter isPrivativeFoilWitness bagWitnesses
+
+isPrivativeFoilWitness :: Witness -> Bool
+isPrivativeFoilWitness = \case
+  WPrivativeFoil {}  -> True
+  WQuantitative {}   -> False
+  WAsymptotic {}     -> False
+  WMechanistic {}    -> False
+  WConcreteSymbol {} -> False
+
+-- | Classify whether any privative contrast foils are present in a witness list.
+classifyPrivativeFoils :: [Witness] -> FoilWitnessState
+classifyPrivativeFoils ws =
+  case NE.nonEmpty (filter isPrivativeFoilWitness ws) of
+    Just foils -> HasPrivativeFoil foils
+    Nothing    -> NoPrivativeFoil
 
 -- | Discharge open coeffect obligations into final diagnostics using an
 -- indexed phase transition from 'PhaseOpen' to 'PhaseDischarged'.
 dischargeCoeffects :: CoeffectState 'PhaseOpen -> CoeffectState 'PhaseDischarged
 dischargeCoeffects (OpenCoeffects CoeffectBag { bagObligations, bagWitnesses, bagDiagnostics }) =
-  let strength = classifyWitnesses bagWitnesses
-  in DischargedCoeffects (bagDiagnostics <> concatMap (checkObl strength) bagObligations)
+  let strength  = classifyWitnesses bagWitnesses
+      foilState = classifyPrivativeFoils bagWitnesses
+  in DischargedCoeffects (bagDiagnostics <> concatMap (checkObl strength foilState) bagObligations)
   where
     strengthDischargesEval :: WitnessStrength -> Bool
     strengthDischargesEval = \case
@@ -422,9 +493,14 @@ dischargeCoeffects (OpenCoeffects CoeffectBag { bagObligations, bagWitnesses, ba
       MechanisticOnly {}     -> False
       QuantitativeCapable {} -> True
 
-    checkObl :: WitnessStrength -> Obligation -> [Diagnostic]
-    checkObl strength = \case
-      NeedEvaluativeWitness { oblModifier, oblModSpan, oblHeadText, oblFullSpan }
+    foilDischargesTrouser :: FoilWitnessState -> Bool
+    foilDischargesTrouser = \case
+      NoPrivativeFoil     -> False
+      HasPrivativeFoil {} -> True
+
+    checkObl :: WitnessStrength -> FoilWitnessState -> Obligation -> [Diagnostic]
+    checkObl strength foilState = \case
+      NeedEvaluativeWitness oblModifier oblModSpan oblHeadText oblFullSpan
         | strengthDischargesEval strength -> []
         | otherwise ->
             [ Diagnostic
@@ -456,7 +532,7 @@ dischargeCoeffects (OpenCoeffects CoeffectBag { bagObligations, bagWitnesses, ba
                     ]
                 }
             ]
-      NeedMeasureWitness { oblModifier, oblModSpan, oblHeadText, oblFullSpan }
+      NeedMeasureWitness oblModifier oblModSpan oblHeadText oblFullSpan
         | strengthDischargesMeasure strength -> []
         | otherwise ->
             [ Diagnostic
@@ -489,12 +565,110 @@ dischargeCoeffects (OpenCoeffects CoeffectBag { bagObligations, bagWitnesses, ba
                     ]
                 }
             ]
+      NeedVeridicalFoil oblModifier oblModSpan oblTarget oblFullSpan
+        | foilDischargesTrouser foilState -> []
+        | otherwise -> case oblTarget of
+            VeridicalAttributive AttributiveVeridicalTarget { avtHeadSurface, avtHeadLemma, avtHeadSort, avtFormalQual } ->
+              let sortDesc =
+                    if avtHeadSort == avtFormalQual
+                      then "Q_F = " <> ontoSortName avtHeadSort
+                      else "sort = " <> ontoSortName avtHeadSort <> ", Q_F = " <> ontoSortName avtFormalQual
+              in [ Diagnostic
+                     { diagCode = E305_UnlicensedVeridical
+                     , diagSeverity = SevError
+                     , diagSpan = oblModSpan
+                     , diagHeadline =
+                         "Unlicensed veridical modifier \"" <> oblModifier
+                         <> "\" on \"" <> avtHeadSurface <> "\" adds zero extensional restriction"
+                     , diagExplanation =
+                         "By Austin's (1962) trouser-word principle, Partee (2010), and Del Pinal's (2015) "
+                         <> "Dual Content Semantics in Asher's (2011) TCL, nominal \"" <> avtHeadLemma
+                         <> "\" (" <> sortDesc <> ") already denotes bona fide instances via its formal "
+                         <> "and constitutive qualia. Without a Pustejovsky (1995) co-composed technical "
+                         <> "sense (such as \"real number\" or \"actual parameter\") or an explicit privative "
+                         <> "contrast foil (such as \"mock\", \"stub\", or \"virtual\") in the sentence, \""
+                         <> oblModifier <> "\" is vacuous validity emphasis."
+                     , diagAlgorithm = "Austin Trouser-Word, TCL Presupposition & GL Co-Composition (T-TCL-Veridical)"
+                     , diagPatches =
+                         [ EditPatch
+                             { patchSummary = "Elide vacuous veridical modifier \"" <> oblModifier <> "\""
+                             , patchTargetSpan = oblModSpan
+                             , patchReplacement = ""
+                             , patchApplicability = PatchSafe
+                             }
+                         ]
+                     }
+                 ]
+            VeridicalPredicative ->
+              [ Diagnostic
+                  { diagCode = E305_UnlicensedVeridical
+                  , diagSeverity = SevError
+                  , diagSpan = oblModSpan
+                  , diagHeadline =
+                      "Unlicensed predicative veridical \"" <> oblModifier
+                      <> "\" asserts vacuous ontological validity"
+                  , diagExplanation =
+                      "By Austin's (1962) trouser-word principle and Asher's (2011) TCL, predicative \""
+                      <> oblModifier <> "\" contributes no positive truth-conditional property unless "
+                      <> "contrasted against an explicit privative or simulated foil (such as \"mock\", "
+                      <> "\"stub\", or \"virtual\") in the sentence."
+                  , diagAlgorithm = "Austin Trouser-Word & TCL Presupposition (T-TCL-Veridical)"
+                  , diagPatches =
+                      [ EditPatch
+                          { patchSummary =
+                              "Replace vacuous veridical \"" <> oblModifier <> "\" with a concrete predicate"
+                          , patchTargetSpan = oblFullSpan
+                          , patchReplacement = "is <concrete property>"
+                          , patchApplicability = PatchPlaceholder
+                          }
+                      ]
+                  }
+              ]
+      NeedVeridicalVerum oblModifier oblModSpan oblHeadText oblFullSpan ->
+        [ Diagnostic
+            { diagCode = E305_UnlicensedVeridical
+            , diagSeverity = SevError
+            , diagSpan = oblModSpan
+            , diagHeadline =
+                "Unlicensed epistemic verum modifier \"" <> oblModifier
+                <> "\" on \"" <> oblHeadText <> "\""
+            , diagExplanation =
+                "In Romero & Han's (2004) epistemic semantics, \"" <> oblModifier
+                <> "\" lexicalizes the conversational certainty operator VERUM(p). "
+                <> "Declarative technical specifications already carry full Stalnakerian "
+                <> "assertion commitment, making unmotivated validity emphasis pleonastic."
+            , diagAlgorithm = "Romero-Han Epistemic VERUM & TCL Modification (T-TCL-Veridical)"
+            , diagPatches =
+                [ EditPatch
+                    { patchSummary = "Elide pleonastic verum modifier \"" <> oblModifier <> "\""
+                    , patchTargetSpan = oblModSpan
+                    , patchReplacement = ""
+                    , patchApplicability = PatchSafe
+                    }
+                , EditPatch
+                    { patchSummary = "State the concrete invariant directly"
+                    , patchTargetSpan = oblFullSpan
+                    , patchReplacement = "<direct technical claim>"
+                    , patchApplicability = PatchPlaceholder
+                    }
+                ]
+            }
+        ]
 
--- | Clausal boundary discharge rule (T-EvalDischarge / T-DegreeWitness):
+-- | Clausal boundary discharge rule (T-EvalDischarge, T-DegreeWitness, T-TCL-Veridical):
 -- Quantitative or asymptotic witnesses discharge both SubsectiveGradable and
--- EvaluativeSpeaker obligations; mechanistic adjuncts ("by retrying...",
--- "via `RingBuffer`") discharge EvaluativeSpeaker obligations.
+-- EvaluativeSpeaker obligations, mechanistic adjuncts ("by retrying...",
+-- "via `RingBuffer`") discharge EvaluativeSpeaker obligations, and privative
+-- contrast foils ("mock", "stub", "virtual") discharge VeridicalTrouser obligations.
 dischargeClauseEffects :: CoeffectBag -> [Diagnostic]
 dischargeClauseEffects bag =
   case dischargeCoeffects (OpenCoeffects bag) of
     DischargedCoeffects diags -> diags
+
+-- | Discharge a clause's coeffect obligations while pooling sentence-level
+-- privative contrast foils ('WPrivativeFoil') across coordinated or conditional
+-- sister clauses in the same sentence.
+dischargeClauseEffectsWithFoils :: [Witness] -> CoeffectBag -> [Diagnostic]
+dischargeClauseEffectsWithFoils extraFoils bag =
+  let foilOnlyBag = CoeffectBag [] (filter isPrivativeFoilWitness extraFoils) []
+  in dischargeClauseEffects (bag <> foilOnlyBag)

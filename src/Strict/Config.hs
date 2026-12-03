@@ -295,6 +295,7 @@ data LexiconPolicy = LexiconPolicy
   , lpDenyTerms                :: !(Set Text)
   , lpAllowModifiers           :: !(Set Text)
   , lpDenyEvaluatives          :: !(Set Text)
+  , lpDenyVeridicals           :: !(Set Text)
   , lpAllowIdioms              :: !(Set (Text, Text))
   , lpAllowCodeAtoms           :: !(Set Text)
   , lpDenyAnthropomorphicVerbs :: !(Set Text)
@@ -307,6 +308,7 @@ emptyLexiconPolicy = LexiconPolicy
   , lpDenyTerms                = Set.empty
   , lpAllowModifiers           = Set.empty
   , lpDenyEvaluatives          = Set.empty
+  , lpDenyVeridicals           = Set.empty
   , lpAllowIdioms              = Set.empty
   , lpAllowCodeAtoms           = Set.empty
   , lpDenyAnthropomorphicVerbs = Set.empty
@@ -796,6 +798,9 @@ parseStrictConfig fp content = do
            "deny_evaluatives" -> do
              xs <- parseStringArray ln val
              Right (cfg { scLexicon = lp { lpDenyEvaluatives = lpDenyEvaluatives lp <> normSet xs } })
+           "deny_veridicals" -> do
+             xs <- parseStringArray ln val
+             Right (cfg { scLexicon = lp { lpDenyVeridicals = lpDenyVeridicals lp <> normSet xs } })
            "allow_idioms" -> do
              xs <- parseStringArray ln val
              pairs <- mapM parseIdiomPair xs
@@ -1225,6 +1230,7 @@ scaffoldStrictToml symbols =
           , "# deny_terms = [\"magic\", \"leverage\"]"
           , "# allow_modifiers = [\"fast\"]"
           , "# deny_evaluatives = [\"blazingly\"]"
+          , "# deny_veridicals = [\"definitely\"]"
           , "# allow_idioms = [\"lazy evaluation\", \"smart pointer\"]"
           , "# allow_code_atoms = []"
           , ""

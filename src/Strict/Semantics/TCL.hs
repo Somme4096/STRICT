@@ -2,8 +2,8 @@
 
 -- | Nicholas Asher's (2011) Type Composition Logic (TCL) combined with
 -- James Pustejovsky's (1995) Generative Lexicon (GL) Qualia Structure for
--- fine-grained animacy presupposition checking, co-composition licensing,
--- and qualia-projected de-anthropomorphization repairs.
+-- fine-grained animacy presupposition checking, veridical trouser-word and
+-- co-composition licensing, and qualia-projected de-anthropomorphization repairs.
 module Strict.Semantics.TCL
   ( AnimacyGrade (..)
   , renderAnimacy
@@ -18,13 +18,20 @@ module Strict.Semantics.TCL
   , tclModOutcomeToBag
   , TclSubjectOutcome (..)
   , tclSubjOutcomeToBag
+  , TclVeridicalOutcome (..)
+  , tclVeridicalOutcomeToBag
   , AdjRepairStrategy (..)
   , resolveNominalQualia
+  , defaultVeridicalIdioms
   , isCoComposedIdiom
   , isCoComposedIdiomWith
+  , isVeridicalCoComposed
+  , isVeridicalCoComposedWith
   , isLockHoldCoComposition
   , justifyModifierTCL
   , justifyModifierTCLWith
+  , justifyVeridicalTCL
+  , justifyVeridicalTCLWith
   , justifySubjectTCL
   , synthesizeQualiaVerbRepairs
   , suggestAdjectiveRepair
@@ -158,6 +165,23 @@ tclSubjOutcomeToBag = \case
   TclSubjSatisfied             -> emptyBag
   TclSubjLockHoldCoComposition -> emptyBag
   TclSubjViolation diag        -> emitDiag diag
+
+-- | Explicit algebraic outcome of nominal-modifier TCL / Generative Lexicon
+-- veridical presupposition checking (Austin 1962, Pustejovsky 1995, Partee 2010,
+-- Asher 2011, Del Pinal 2015).
+data TclVeridicalOutcome
+  = TclVeridicalTrivial
+  | TclVeridicalCoComposedIdiom
+  | TclVeridicalRequiresFoil !Obligation
+  | TclVeridicalVerumViolation !Obligation
+  deriving stock (Eq, Show)
+
+tclVeridicalOutcomeToBag :: TclVeridicalOutcome -> CoeffectBag
+tclVeridicalOutcomeToBag = \case
+  TclVeridicalTrivial            -> emptyBag
+  TclVeridicalCoComposedIdiom    -> emptyBag
+  TclVeridicalRequiresFoil obl   -> emitObligation obl
+  TclVeridicalVerumViolation obl -> emitObligation obl
 
 -- | Typed repair strategy for anthropomorphic nominal modifiers.
 data AdjRepairStrategy
@@ -296,6 +320,40 @@ defaultCoComposedIdioms = Set.fromList
   , ("headless", "browser")
   ]
 
+-- | Established mathematical, systems, and PL terms where a veridical
+-- modifier ("real", "actual") selects a formal domain concept via Pustejovsky
+-- (1995, Ch. 7) Co-Composition / Selective Binding rather than rhetorical emphasis.
+defaultVeridicalIdioms :: Set (Text, Text)
+defaultVeridicalIdioms = Set.fromList
+  [ ("real", "number")
+  , ("real", "part")
+  , ("real", "axis")
+  , ("real", "analysis")
+  , ("real", "time")
+  , ("real", "mode")
+  , ("real", "address")
+  , ("real", "uid")
+  , ("real", "gid")
+  , ("actual", "parameter")
+  , ("actual", "argument")
+  , ("actual", "type")
+  ]
+
+-- | Pustejovsky (1995, Ch. 7) / Asher (2011, Ch. 6-7) Lexicalized Co-Composition
+-- for veridical modifiers ("real number", "real time", "actual parameter").
+isVeridicalCoComposed :: Text -> Text -> Bool
+isVeridicalCoComposed = isVeridicalCoComposedWith Set.empty
+
+-- | Variant of 'isVeridicalCoComposed' admitting project-configured idiom pairs
+-- from `strict.toml` `[lexicon] allow_idioms`. Normalizes case internally.
+isVeridicalCoComposedWith :: Set (Text, Text) -> Text -> Text -> Bool
+isVeridicalCoComposedWith extraIdioms modRaw headRaw =
+  let modLow    = T.toCaseFold modRaw
+      headLow   = T.toCaseFold headRaw
+      normExtra = Set.map (bimap T.toCaseFold T.toCaseFold) extraIdioms
+  in (modLow, headLow) `Set.member` normExtra
+     || (modLow, headLow) `Set.member` defaultVeridicalIdioms
+
 -- | Pustejovsky (1995, Ch. 7) / Asher (2011, Ch. 6-7) Lexicalized Co-Composition:
 -- Certain modifier-head pairs select an established computational sense via
 -- bidirectional functor-argument co-composition rather than literal animacy!
@@ -405,6 +463,59 @@ justifyModifierTCLWith extraIdioms modText headText headSort headQ reqAnim modSp
            , diagAlgorithm = "Asher TCL Presupposition & GL Co-Composition (T-TCL-Animacy)"
            , diagPatches = patches
            }
+
+-- | Rule T-TCL-Veridical: Verify whether a veridical / trouser-word modifier
+-- ("real", "actual", "genuine", "authentic", "legitimate") is licensed by
+-- Generative Lexicon Co-Composition against the head nominal's qualia, or must
+-- percolate a privative-foil obligation \pi_{foil} to the governing sentence.
+justifyVeridicalTCL
+  :: CollocMode  -- ^ Modifier collocation mode
+  -> Text        -- ^ Modifier lemma
+  -> Text        -- ^ Modifier surface form
+  -> Text        -- ^ Head nominal lemma
+  -> Text        -- ^ Head nominal surface form
+  -> OntoSort    -- ^ Head ontological sort
+  -> Qualia      -- ^ Head qualia \mathcal{Q}(head)
+  -> Span        -- ^ Modifier span
+  -> Span        -- ^ Combined N-bar span
+  -> TclVeridicalOutcome
+justifyVeridicalTCL = justifyVeridicalTCLWith Set.empty
+
+-- | Variant of 'justifyVeridicalTCL' admitting project-configured co-composed
+-- idiom pairs from `strict.toml` `[lexicon] allow_idioms`.
+justifyVeridicalTCLWith
+  :: Set (Text, Text) -- ^ Extra allowed co-composed idioms from `strict.toml`
+  -> CollocMode       -- ^ Modifier collocation mode
+  -> Text             -- ^ Modifier lemma
+  -> Text             -- ^ Modifier surface form
+  -> Text             -- ^ Head nominal lemma
+  -> Text             -- ^ Head nominal surface form
+  -> OntoSort         -- ^ Head ontological sort
+  -> Qualia           -- ^ Head qualia \mathcal{Q}(head)
+  -> Span             -- ^ Modifier span
+  -> Span             -- ^ Combined N-bar span
+  -> TclVeridicalOutcome
+justifyVeridicalTCLWith extraIdioms mode modLemma modSurf headLemma headSurf headSort headQ modSp fullSp =
+  case mode of
+    Intersective       -> TclVeridicalTrivial
+    SubsectiveGradable -> TclVeridicalTrivial
+    EvaluativeSpeaker  -> TclVeridicalTrivial
+    EvidentialQuant    -> TclVeridicalTrivial
+    PrivativeFoil      -> TclVeridicalTrivial
+    VeridicalModifier vk -> case vk of
+      VeridicalTrouser
+        | isVeridicalCoComposedWith extraIdioms modLemma headLemma ->
+            TclVeridicalCoComposedIdiom
+        | otherwise ->
+            let target = VeridicalAttributive AttributiveVeridicalTarget
+                  { avtHeadSurface = headSurf
+                  , avtHeadLemma   = headLemma
+                  , avtHeadSort    = headSort
+                  , avtFormalQual  = qFormal headQ
+                  }
+            in TclVeridicalRequiresFoil (NeedVeridicalFoil modSurf modSp target fullSp)
+      VeridicalVerum ->
+        TclVeridicalVerumViolation (NeedVeridicalVerum modSurf modSp headSurf fullSp)
 
 -- | Rule T-TCL-Subj: Verify clausal subject NP Qualia \mathcal{Q}(subj) against
 -- the predicate's (or percolated psychological adverb's!) animacy presupposition \pi_{subj}.

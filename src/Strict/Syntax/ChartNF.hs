@@ -142,8 +142,7 @@ parseSentenceChartNFWith lexPol symTbl measureRaw toksNE =
                RawNotRequested     -> 0
                RawSkippedTooLong {} -> 0
                RawCompleted cnt    -> cnt
-             clauseDiags =
-               concatMap (dischargeClauseEffects . clfEffects) (sentenceClauses primaryLF)
+             clauseDiags = dischargeSentenceEffects primaryLF
              (status, ambigDiag) = case restLFs of
                [] -> (ParseUnique primaryLF, [])
                (secondLF : moreLFs) ->
@@ -360,8 +359,9 @@ recoverMaximalProjections fullSpan chart =
           , d <- ds
           , isUsefulChunk d
           ]
-      chosen  = selectNonOverlapping [] candidates
-      diags   = concatMap (extractChunkDiags . ccDeriv) chosen
+      chosen     = selectNonOverlapping [] candidates
+      chunkFoils = concatMap (extractChunkFoils . ccDeriv) chosen
+      diags      = concatMap (extractChunkDiags chunkFoils . ccDeriv) chosen
       sLFs    = mapMaybe (extractSentLF . ccDeriv) chosen
       synthLF = case listToMaybe sLFs of
         Just s  -> Just s
@@ -438,26 +438,49 @@ recoverMaximalProjections fullSpan chart =
       SemAliasBind           -> Nothing
       SemBindPart {}         -> Nothing
 
-    extractChunkDiags :: Deriv -> [Diagnostic]
-    extractChunkDiags Deriv { drvSem, drvEffects } = case drvSem of
-      SemSent sLF        -> concatMap (dischargeClauseEffects . clfEffects) (sentenceClauses sLF)
-      SemNom {}          -> dischargeClauseEffects drvEffects
-      SemNP {}           -> dischargeClauseEffects drvEffects
-      SemDet {}          -> dischargeClauseEffects drvEffects
-      SemMod {}          -> dischargeClauseEffects drvEffects
-      SemVP {}           -> dischargeClauseEffects drvEffects
-      SemTrans {}        -> dischargeClauseEffects drvEffects
-      SemCopulaAdj {}    -> dischargeClauseEffects drvEffects
-      SemPrep {}         -> dischargeClauseEffects drvEffects
-      SemGerund {}       -> dischargeClauseEffects drvEffects
-      SemDiscourseMod {} -> dischargeClauseEffects drvEffects
-      SemCondSub {}      -> dischargeClauseEffects drvEffects
-      SemSentMod {}      -> dischargeClauseEffects drvEffects
-      SemCoordConj {}    -> dischargeClauseEffects drvEffects
-      SemCoordPart {}    -> dischargeClauseEffects drvEffects
-      SemPunct           -> dischargeClauseEffects drvEffects
-      SemAliasBind       -> dischargeClauseEffects drvEffects
-      SemBindPart {}     -> dischargeClauseEffects drvEffects
+    extractChunkFoils :: Deriv -> [Witness]
+    extractChunkFoils Deriv { drvSem, drvEffects } = case drvSem of
+      SemSent sLF ->
+        extractPrivativeFoils drvEffects
+        <> concatMap (extractPrivativeFoils . clfEffects) (NE.toList (sentenceClauses sLF))
+      SemNom {}          -> extractPrivativeFoils drvEffects
+      SemNP {}           -> extractPrivativeFoils drvEffects
+      SemDet {}          -> extractPrivativeFoils drvEffects
+      SemMod {}          -> extractPrivativeFoils drvEffects
+      SemVP {}           -> extractPrivativeFoils drvEffects
+      SemTrans {}        -> extractPrivativeFoils drvEffects
+      SemCopulaAdj {}    -> extractPrivativeFoils drvEffects
+      SemPrep {}         -> extractPrivativeFoils drvEffects
+      SemGerund {}       -> extractPrivativeFoils drvEffects
+      SemDiscourseMod {} -> extractPrivativeFoils drvEffects
+      SemCondSub {}      -> extractPrivativeFoils drvEffects
+      SemSentMod {}      -> extractPrivativeFoils drvEffects
+      SemCoordConj {}    -> extractPrivativeFoils drvEffects
+      SemCoordPart {}    -> extractPrivativeFoils drvEffects
+      SemPunct           -> extractPrivativeFoils drvEffects
+      SemAliasBind       -> extractPrivativeFoils drvEffects
+      SemBindPart {}     -> extractPrivativeFoils drvEffects
+
+    extractChunkDiags :: [Witness] -> Deriv -> [Diagnostic]
+    extractChunkDiags extraFoils Deriv { drvSem, drvEffects } = case drvSem of
+      SemSent sLF        -> dischargeSentenceEffectsWithFoils extraFoils sLF
+      SemNom {}          -> dischargeClauseEffectsWithFoils extraFoils drvEffects
+      SemNP {}           -> dischargeClauseEffectsWithFoils extraFoils drvEffects
+      SemDet {}          -> dischargeClauseEffectsWithFoils extraFoils drvEffects
+      SemMod {}          -> dischargeClauseEffectsWithFoils extraFoils drvEffects
+      SemVP {}           -> dischargeClauseEffectsWithFoils extraFoils drvEffects
+      SemTrans {}        -> dischargeClauseEffectsWithFoils extraFoils drvEffects
+      SemCopulaAdj {}    -> dischargeClauseEffectsWithFoils extraFoils drvEffects
+      SemPrep {}         -> dischargeClauseEffectsWithFoils extraFoils drvEffects
+      SemGerund {}       -> dischargeClauseEffectsWithFoils extraFoils drvEffects
+      SemDiscourseMod {} -> dischargeClauseEffectsWithFoils extraFoils drvEffects
+      SemCondSub {}      -> dischargeClauseEffectsWithFoils extraFoils drvEffects
+      SemSentMod {}      -> dischargeClauseEffectsWithFoils extraFoils drvEffects
+      SemCoordConj {}    -> dischargeClauseEffectsWithFoils extraFoils drvEffects
+      SemCoordPart {}    -> dischargeClauseEffectsWithFoils extraFoils drvEffects
+      SemPunct           -> dischargeClauseEffectsWithFoils extraFoils drvEffects
+      SemAliasBind       -> dischargeClauseEffectsWithFoils extraFoils drvEffects
+      SemBindPart {}     -> dischargeClauseEffectsWithFoils extraFoils drvEffects
 
     synthesizeFallbackClause :: Span -> [Deriv] -> Maybe SentenceLF
     synthesizeFallbackClause sp ds =

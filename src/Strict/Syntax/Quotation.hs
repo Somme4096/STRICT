@@ -819,7 +819,7 @@ isMetalinguisticPrenominal = \case
         , "function", "macro", "module", "crate", "package", "plugin", "field"
         , "property", "option", "flag", "setting", "key", "header", "verb", "noun"
         , "word", "string", "prefix", "suffix", "value", "status", "state", "phase"
-        , "stage", "role", "kind", "variant", "branch", "channel", "profile"
+        , "stage", "role", "kind", "variant", "branch", "channel", "profile", "type"
         , "backend", "frontend", "runtime", "interface", "client", "app", "service"
         , "daemon", "script", "file", "directory", "folder", "bundle", "binary", "loop"
         ]

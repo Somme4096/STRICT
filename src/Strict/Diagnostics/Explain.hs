@@ -30,11 +30,11 @@ pillarBandInfo = \case
   PillarEnvironment -> ("E0xx", "Environment & Signature Axioms")
   PillarSyntax      -> ("E1xx", "Surface Syntax, Quotation & CCG Parsing")
   PillarTerminology -> ("E2xx", "Closed-World Terminology & Reference")
-  PillarCollocation -> ("E3xx", "Sort Lattice, TCL Animacy & Graded Coeffects")
+  PillarCollocation -> ("E3xx", "Sort Lattice, TCL Animacy, Veridicality & Coeffects")
   PillarRelational  -> ("E4xx", "Clause Pragmatics & Local Discourse Coherence")
   PillarStructure   -> ("E5xx", "Document-Tree Macro-Structure & Metrics")
 
--- | Render a formatted table of all 21 STRICT diagnostic rules ordered by
+-- | Render a formatted table of all 22 STRICT diagnostic rules ordered by
 -- architectural immutability band (`E0xx`..`E5xx`) and active enforcement level.
 renderRulesTable :: RulePolicy -> Text
 renderRulesTable rp =
@@ -214,6 +214,15 @@ ruleDetails = \case
           "The fast router processes packets."
       , rdPassingExample =
           "The router processes packets in O(1) time (< 2ms)."
+      }
+  E305_UnlicensedVeridical ->
+    RuleDoc
+      { rdRationale =
+          "Implements Austin's (1962) trouser-word principle, Partee (2010), Del Pinal's (2015) Dual Content Semantics, Asher's (2011) TCL, Pustejovsky's (1995) GL Co-Composition, and Romero & Han's (2004) epistemic VERUM operator. Rejects vacuous validity modifiers (`real`, `actual`, `genuine`, `authentic`, `legitimate`, `real-world`, `bona fide`) unless licensed by a GL co-composed technical sense (`real number`, `real time`, `actual parameter`) or an explicit privative contrast foil (`mock`, `stub`, `virtual`, `simulated`) in the sentence, and rejects pleonastic VERUM intensifiers (`really`, `actually`, `truly`, `literally`)."
+      , rdFailingExample =
+          "`HttpRouter` performs real checks on a real symbol in your actual repository."
+      , rdPassingExample =
+          "`HttpRouter` performs checks on a symbol in your repository. (Or: Unlike a mock token, `HttpRouter` accepts a real token.)"
       }
   E401_VacuousConditional ->
     RuleDoc
