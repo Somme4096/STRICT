@@ -1,12 +1,14 @@
 # STRICT
 
-**Syntactic Type-checker for Relational Inference, Collocation, and Terminology**
+***S**yntactic **T**ype-checker for **R**elational **I**nference, **C**ollocation, and **T**erminology*
 
 `STRICT` is a deterministic, zero-neural static type-and-coeffect analyzer and discourse linter for technical English prose, implemented in Haskell (GHC 9.10 / GHC2021). It treats technical documentation as a formal language checked against a repository's closed-world symbol signature $\Gamma$ and a threaded Discourse Representation Structure (DRS) $\Delta$.
 
 ## In a nutshell
 
-`STRICT` is a linter for technical English documentation. `STRICT` performs non-grammatical checks based on formal linguistics models that usual grammar checkers cannot detect. `STRICT` enforces code-documentation consistency, modifier witnesses, animacy rules, and discourse coherence.
+`STRICT` is a linter for technical English documentation. `STRICT` performs non-grammatical checks based on formal linguistic models to identify errors that standard grammar checkers cannot detect. 
+
+`STRICT` is primarily designed to counter semantic defects in LLM-generated text by requiring evidential witnesses for modifiers, enforcing animacy coherence and checking code-documentation consistency.
 
 ```console
 $ strict check --repo examples/mock_repo examples/ai_slop_spec.md
