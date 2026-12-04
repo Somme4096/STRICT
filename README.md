@@ -61,7 +61,7 @@ $$\Gamma ; \Delta \vdash e : C[\rho, \kappa] \;\mathbf{!}\; (\mathcal{O}, \mathc
   - Well-formed object-language `` `code` `` mentions (identifiers, CLI flags, paths, expressions like `` `n=15` ``, and uppercase/underscored environment variables like `` `XXX_XXXX` ``) enter CCG as Quinean autonymous nominals ($\ulcorner s \urcorner : NP_\kappa \mid N_\kappa$), participating in Jackendoff (1984) Close Apposition (`External runtime \`@deepseek-ai/dsh\`` preserves left sortal head `runtime : Component`).
   - Syntactically or metalinguistically abusive inline `` `code` `` triggers `E101_QuotationalAbuse` (`T-Quotation`):
     1. Poplack (1980) Free-Morpheme Constraint: `Quotation` rejects code tokens attaching sub-lexical clitics or English suffixes across backtick delimiters (`` `HttpRouter`s ``, `` `PayloadCodec`'s ``).
-    2. Quine (1940) Opacity and Potts (2007) Two-Dimensional Mixed Quotation: `Quotation` rejects backticked prose tokens (such as active Matrix-Language verbs, modals, adpositions, `-ly` adverbs, or evaluative and gradable modifiers in `` `directory` `holds` `files` `seamlessly` ``). `Quotation` emits their use-dimension $\llbracket \alpha \rrbracket^u$ into CCG so `E302` ("holds") and `E303` ("seamlessly") cannot be laundered via monospace.
+    2. Quine (1940) Opacity and Potts (2007) Two-Dimensional Mixed Quotation: `Quotation` rejects backticked prose tokens (such as active Matrix-Language verbs, modals, adpositions, `-ly` adverbs, or evaluative and gradable modifiers in `` `directory` `holds` `files` `seamlessly` ``). `Quotation` emits their use-dimension $[\![ \alpha ]\!]^u$ into CCG so `E302` ("holds") and `E303` ("seamlessly") cannot be laundered via monospace.
     3. Longobardi (1994) $D^0$-Selection and Intra-Quotational Inflection: `Quotation` rejects determiner-bound plain-English code tokens (``"The `server` sends a `response`"``), intra-quotational English plural tokens (``"rejects `requests`"``), and backticked metaphor tokens (``"A `gateway`"``). `Quotation` accepts bare value atoms (``"on `web`"``) and metalinguistic prenominals (``"the `async` keyword"``).
     4. Myers-Scotton (1993) Matrix-Language Frame (MLF) Saturation (`E103_CodeSwitchingSaturation`, `T-Quote-MLF`): warns when $\ge 5$ disjoint (uncoordinated) Embedded-Language code islands and $\ge 35\%$ code-token density fragment a single conceptual or root prose clause of $\ge 8$ content tokens (thresholds configurable in `strict.toml`).
   - `*emph*` / `**strong**` project Rooth (1992) Focus ($F$-marking) (`[F]`), licensing contrastive negation against sortal alternatives in $C_f$ and Potts (2005) metalinguistic appositive alias binding (`` `HttpRouter`, the **gateway**, ``).
@@ -108,7 +108,7 @@ mise use -g github:Somme4096/STRICT
 # or
 
 # Install prebuilt binary (Linux x86_64 or macOS arm64)
-curl -fsSL https://github.com/Somme4096/STRICT/releases/latest/download/strict-v0.1.0-x86_64-unknown-linux-gnu.tar.gz \
+curl -fsSL https://github.com/Somme4096/STRICT/releases/latest/download/strict-v0.9.15-x86_64-unknown-linux-gnu.tar.gz \
   | tar -xz -C ~/.local/bin strict
 
 # or

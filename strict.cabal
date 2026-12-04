@@ -1,6 +1,6 @@
 cabal-version:      3.4
 name:               strict
-version:            0.1.0.0
+version:            0.9.15
 synopsis:           Syntactic Type-checker for Relational Inference, Collocation, and Terminology
 description:
   STRICT is a deterministic, zero-neural static type-and-coeffect analyzer and
