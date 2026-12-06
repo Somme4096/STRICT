@@ -108,7 +108,7 @@ mise use -g github:Somme4096/STRICT
 # or
 
 # Install prebuilt binary (Linux x86_64 or macOS arm64)
-curl -fsSL https://github.com/Somme4096/STRICT/releases/latest/download/strict-v0.9.15-x86_64-unknown-linux-gnu.tar.gz \
+curl -fsSL https://github.com/Somme4096/STRICT/releases/latest/download/strict-v0.9.16-x86_64-unknown-linux-gnu.tar.gz \
   | tar -xz -C ~/.local/bin strict
 
 # or
