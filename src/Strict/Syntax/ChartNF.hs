@@ -125,7 +125,7 @@ parseSentenceChartNFWith lexPol symTbl measureRaw toksNE =
         [ (sentenceSemSig sLF, (sLF, d))
         | (sLF, d) <- reverse nfRoots
         ]
-      distinctLFs = map fst (Map.elems bySemSig)
+      distinctLFs = sortOn (length . dischargeSentenceEffects) (map fst (Map.elems bySemSig))
       numClasses  = Map.size bySemSig
       fullSpan    = mergeSpan (tokSpan firstTok) (tokSpan lastTok)
   in case distinctLFs of

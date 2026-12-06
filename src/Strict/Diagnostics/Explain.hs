@@ -200,20 +200,20 @@ ruleDetails = \case
   E303_UnwitnessedEvaluative ->
     RuleDoc
       { rdRationale =
-          "Treats speaker-oriented promotional modifiers (`robust`, `seamless`, `gracefully`) as graded coeffects requiring a quantitative bound (`within 5ms`, `O(1)`) or grounded mechanistic adjunct (`by retrying requests`, `via `RingBuffer``) in the minimal governing S projection."
+          "Treats speaker-oriented promotional modifiers (`robust`, `seamless`, `gracefully`) as multidimensional graded coeffects (Sassoon 2013) requiring a commensurable quantitative bound (Andrew Kennedy 1994, 1996), non-exponential asymptotic bound, or grounded mechanistic adjunct (`by retrying requests`, `via `RingBuffer``) scoped to the same target in the minimal governing S projection."
       , rdFailingExample =
-          "`HttpRouter` gracefully rejects malformed requests."
+          "`HttpRouter` gracefully rejects malformed requests within 12km."
       , rdPassingExample =
           "`HttpRouter` gracefully rejects malformed requests within 5ms."
       }
   E304_UnmeasuredGradable ->
     RuleDoc
       { rdRationale =
-          "Follows Kennedy (2007) on relative gradable predicates (`fast`, `lightweight`, `scalable`): warns unless accompanied by a quantitative threshold or asymptotic bound."
+          "Follows Kennedy & McNally (2005), Kennedy (2007), Sassoon (2010, 2019), and Andrew Kennedy (1994, 1996) on relative gradable predicates (`fast`, `lightweight`, `compact`, `scalable`): rejects unmeasured claims as well as witnesses with the wrong dimension (`12km` or `64 bytes` for `fast`), nominal scale (`404`), inverted bound polarity (`> 10s` or `O(2^n)` for `fast`), or mismatched target entity."
       , rdFailingExample =
-          "The fast router processes packets."
+          "The 12km fast router processes packets."
       , rdPassingExample =
-          "The router processes packets in O(1) time (< 2ms)."
+          "The fast router processes packets within 5ms (or in O(1) time)."
       }
   E305_UnlicensedVeridical ->
     RuleDoc

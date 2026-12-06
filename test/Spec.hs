@@ -1344,18 +1344,18 @@ spanSortTclNegativeTests =
       mechMeasureOut =
         dischargeCoeffects
           (OpenCoeffects
-            (emitObligation (NeedMeasureWitness "fast" validSpanA "router" validSpanA)
-              <> emitWitness (WMechanistic "by retrying" validSpanA)))
+            (emitObligation (NeedMeasureWitness (lookupGradableScale "fast" (TargetNominal "router")) "fast" validSpanA "router" validSpanA)
+              <> emitWitness (WMechanistic LocusClauseEvent "by retrying" validSpanA)))
       quantMeasureOut =
         dischargeCoeffects
           (OpenCoeffects
-            (emitObligation (NeedMeasureWitness "fast" validSpanA "router" validSpanA)
-              <> emitWitness (WQuantitative "5ms" validSpanA)))
+            (emitObligation (NeedMeasureWitness (lookupGradableScale "fast" (TargetNominal "router")) "fast" validSpanA "router" validSpanA)
+              <> emitWitness (WQuantitative (MeasureSpec dimTime ScaleRatio BoundExact) LocusClauseEvent "5ms" validSpanA)))
       mechEvalOut =
         dischargeCoeffects
           (OpenCoeffects
-            (emitObligation (NeedEvaluativeWitness "gracefully" validSpanA "routes" validSpanA)
-              <> emitWitness (WMechanistic "by retrying" validSpanA)))
+            (emitObligation (NeedEvaluativeWitness (lookupEvaluativeRequirement "gracefully" TargetClauseEvent) "gracefully" validSpanA "routes" validSpanA)
+              <> emitWitness (WMechanistic LocusClauseEvent "by retrying" validSpanA)))
   in [ testPure "Span negative tests: mkPos, mkSpan, mergeSpanChecked, parseLintSelector"
          (assertAll "Span & Selector"
             [ expectLeftEq "mkPos 0 1 0" (InvalidPosCoords 0 1 0) (mkPos 0 1 0)
@@ -2092,6 +2092,139 @@ directivesAutoFixAndCliTests =
      ]
 
 -- =============================================================================
+-- Scale Structure, Dimension Algebra & Witness Soundness Tests
+-- =============================================================================
+
+scaleAndDimensionWitnessTests :: [TestCase]
+scaleAndDimensionWitnessTests =
+  let validSp = Span "scale.md" (Pos 1 1 0) (Pos 1 5 4)
+      kmFastLinterDoc = "## Linting\nA 12km fast linter checks files."
+      fastBytesDoc = "## Routing\nThe fast linter allocates 64 bytes."
+      compactMsDoc = "## Routing\nThe compact router runs within 5ms."
+      gracefulKmDoc = "## Routing\n`HttpRouter` gracefully rejects payloads within 12km."
+      gracefulWithKmDoc = "## Routing\n`HttpRouter` gracefully rejects payloads with 12km."
+      resilientBytesDoc = "## Routing\nThe resilient router allocates 64 bytes."
+      fast404Doc = "## Routing\nThe fast router returns 404."
+      cond404Doc = "## Validation\nIf you enter a nonexistent name, `HttpRouter` returns 404."
+      fastGt10sDoc = "## Routing\nThe fast router processes packets in > 10s."
+      fastExpDoc = "## Routing\nThe fast router processes packets in O(2^n)."
+      throughputLtDoc = "## Routing\nThe high-throughput router handles < 2 rps."
+      gracefulWithinGtDoc = "## Routing\n`HttpRouter` gracefully rejects payloads within > 10s."
+      fastTimeoutObjDoc = "## Routing\nThe fast linter parses 5ms timeouts."
+      compactPayloadObjDoc = "## Routing\nThe compact parser reads 4MB payloads."
+      fastInRustDoc = "## Routing\nThe fast linter runs in Rust."
+      robustInProdDoc = "## Routing\nThe robust router runs in production."
+      fastNonMeasureMathDoc = "## Routing\nThe fast router parses $\\alpha$."
+      fastWithin5msDoc = "## Routing\nThe fast router processes packets within 5ms."
+      fastNLogNDoc = "## Routing\nThe fast router processes packets in O(n log n)."
+      fastBandwidthDoc = "## Routing\nThe fast router handles 500 MB/s."
+      throughputGtDoc = "## Routing\nThe high-throughput router handles > 10000 rps."
+      compact64ByteDoc = "## Storage\nThe 64-byte compact buffer stores frames."
+      compactAllocDoc = "## Storage\nThe compact router allocates 64 bytes."
+      fastTexMsDoc = "## Routing\nThe fast router processes packets within $< 5\\text{ms}$."
+      fastObl = NeedMeasureWitness (lookupGradableScale "fast" (TargetNominal "linter")) "fast" validSp "linter" validSp
+      kmWit = WQuantitative (MeasureSpec dimLength ScaleRatio BoundExact) (LocusEntity "linter") "12km" validSp
+      gt10sWit = WQuantitative (MeasureSpec dimTime ScaleRatio BoundLower) LocusClauseEvent "> 10s" validSp
+      expWit = WAsymptotic (AsympSpec AsympExp ResUnspecified) LocusClauseEvent "O(2^n)" validSp
+      http404Wit = WQuantitative (MeasureSpec dimOne ScaleNominal BoundExact) LocusClauseEvent "404" validSp
+      otherEntWit = WQuantitative (MeasureSpec dimTime ScaleRatio BoundExact) (LocusEntity "timeout") "5ms" validSp
+  in [ testPure "Andrew Kennedy (1994, 1996) abelian dimension algebra and unit parsing"
+         (assertAll "dimension algebra & unit parser"
+            [ assertEq "mul/div cancellation" dimMemory (dimDiv (dimMul dimMemory dimTime) dimTime)
+            , assertEq "dimPow 0 is identity" dimOne (dimPow 0 dimTime)
+            , assertEq "dimMul inverse is identity" dimOne (dimMul dimRate (dimInv dimRate))
+            , assertEq "parseUnitDim MB/s" (Right (dimBandwidth, ScaleRatio)) (parseUnitDim "MB/s")
+            , assertEq "parseUnitDim ops/ms" (Right (dimRate, ScaleRatio)) (parseUnitDim "ops/ms")
+            , assertEq "parseUnitDim km/h" (Right (dimVelocity, ScaleRatio)) (parseUnitDim "km/h")
+            , assertEq "parseMeasureToken 12km"
+                (Right (ParsedQuantitative (MeasureSpec dimLength ScaleRatio BoundExact)))
+                (parseMeasureToken "12km")
+            , assertEq "parseMeasureToken 64-byte"
+                (Right (ParsedQuantitative (MeasureSpec dimMemory ScaleRatio BoundExact)))
+                (parseMeasureToken "64-byte")
+            , assertEq "parseMeasureToken > 10s"
+                (Right (ParsedQuantitative (MeasureSpec dimTime ScaleRatio BoundLower)))
+                (parseMeasureToken "> 10s")
+            , assertEq "parseMeasureToken 404 is Nominal"
+                (Right (ParsedQuantitative (MeasureSpec dimOne ScaleNominal BoundExact)))
+                (parseMeasureToken "404")
+            , assertEq "parseMathMeasure $< 5\\text{ms}$"
+                (Right (ParsedQuantitative (MeasureSpec dimTime ScaleRatio BoundUpper)))
+                (parseMathMeasure "$< 5\\text{ms}$")
+            , assertEq "parseAsympSpec O(2^n)"
+                (Right (AsympSpec AsympExp ResUnspecified))
+                (parseAsympSpec "O(2^n)")
+            , expectLeftEq "parseUnitDim empty" EmptyUnitText (parseUnitDim "")
+            , expectLeftEq "parseUnitDim bogus" (UnknownUnitAtom "furlongs") (parseUnitDim "furlongs")
+            , expectLeftEq "parseUnitDim triple slash" (MalformedCompoundUnit "a/b/c") (parseUnitDim "a/b/c")
+            , expectLeftEq "parseMeasureToken empty" EmptyWitnessText (parseMeasureToken "")
+            , expectLeftEq "parseMeasureToken prose word" (NotAMeasureToken "rust") (parseMeasureToken "rust")
+            , expectLeftEq "parseAsympSpec invalid" (InvalidAsymptoticExpr "O(") (parseAsympSpec "O(")
+            ])
+
+     , testPure "E303 and E304 default to SevError and evaluateObligation surfaces explicit DischargeOutcome constructors"
+         (assertAll "severity & DischargeOutcome"
+            [ assertEq "E303 default severity" SevError (lintDefaultSeverity E303_UnwitnessedEvaluative)
+            , assertEq "E304 default severity" SevError (lintDefaultSeverity E304_UnmeasuredGradable)
+            , assertEq "DimensionMismatch outcome"
+                (FailedDimensionMismatch dimLength kmWit)
+                (evaluateObligation [kmWit] fastObl)
+            , assertEq "PolarityClash outcome"
+                (FailedPolarityClash PreferLower BoundLower gt10sWit)
+                (evaluateObligation [gt10sWit] fastObl)
+            , assertEq "AsymptoticIncompatible outcome"
+                (FailedAsymptoticIncompatible (AsympSpec AsympExp ResUnspecified) expWit)
+                (evaluateObligation [expWit] fastObl)
+            , assertEq "ScaleTypeInvalid outcome"
+                (FailedScaleTypeInvalid ScaleNominal http404Wit)
+                (evaluateObligation [http404Wit] fastObl)
+            , assertEq "TargetMismatch outcome"
+                (FailedTargetMismatch (TargetNominal "linter") (LocusEntity "timeout") otherEntWit)
+                (evaluateObligation [otherEntWit] fastObl)
+            ])
+
+     , testPure "Incommensurable dimensions fail E304/E303 as SevError and trigger E301 on physical-vs-computational nominals"
+         (assertAll "dimensional rejection"
+            [ assertMember "E301 on 12km linter" E301_SelectionalClash (lintCodes kmFastLinterDoc)
+            , assertMember "E304 on 12km fast linter" E304_UnmeasuredGradable (lintCodes kmFastLinterDoc)
+            , assertBool "E304 emitted as SevError"
+                (any (\d -> diagCode d == E304_UnmeasuredGradable && diagSeverity d == SevError)
+                     (lintDiags "km.md" kmFastLinterDoc))
+            , assertMember "E304 on fast + 64 bytes" E304_UnmeasuredGradable (lintCodes fastBytesDoc)
+            , assertMember "E304 on compact + 5ms" E304_UnmeasuredGradable (lintCodes compactMsDoc)
+            , assertMember "E303 on gracefully + 12km" E303_UnwitnessedEvaluative (lintCodes gracefulKmDoc)
+            , assertMember "E303 on gracefully with 12km (no mechanistic bypass)" E303_UnwitnessedEvaluative (lintCodes gracefulWithKmDoc)
+            , assertMember "E303 on resilient + 64 bytes" E303_UnwitnessedEvaluative (lintCodes resilientBytesDoc)
+            ])
+
+     , testPure "Nominal codes (404), inverted polarities (> 10s, < 2 rps, O(2^n)), misscoped targets, and non-metric 'in' PPs cannot discharge E303/E304"
+         (assertAll "scale, polarity, target & prep soundness"
+            [ assertMember "E304 on fast + 404" E304_UnmeasuredGradable (lintCodes fast404Doc)
+            , assertNotMember "404 still satisfies E401 fault specificity" E401_VacuousConditional (lintCodes cond404Doc)
+            , assertMember "E304 on fast + > 10s" E304_UnmeasuredGradable (lintCodes fastGt10sDoc)
+            , assertMember "E304 on fast + O(2^n)" E304_UnmeasuredGradable (lintCodes fastExpDoc)
+            , assertMember "E304 on high-throughput + < 2 rps" E304_UnmeasuredGradable (lintCodes throughputLtDoc)
+            , assertMember "E303 on gracefully within > 10s" E303_UnwitnessedEvaluative (lintCodes gracefulWithinGtDoc)
+            , assertMember "E304 on fast linter + 5ms timeouts" E304_UnmeasuredGradable (lintCodes fastTimeoutObjDoc)
+            , assertMember "E304 on compact parser + 4MB payloads" E304_UnmeasuredGradable (lintCodes compactPayloadObjDoc)
+            , assertMember "E304 on fast linter in Rust" E304_UnmeasuredGradable (lintCodes fastInRustDoc)
+            , assertMember "E303 on robust router in production" E303_UnwitnessedEvaluative (lintCodes robustInProdDoc)
+            , assertMember "E304 on fast + non-measure math" E304_UnmeasuredGradable (lintCodes fastNonMeasureMathDoc)
+            ])
+
+     , testPure "Commensurable typed witnesses cleanly discharge E304 (Time, Bandwidth, Rate, Memory, Asymptotic, TeX math)"
+         (assertAll "valid typed discharge"
+            [ assertNotMember "fast discharged by within 5ms" E304_UnmeasuredGradable (lintCodes fastWithin5msDoc)
+            , assertNotMember "fast discharged by O(n log n)" E304_UnmeasuredGradable (lintCodes fastNLogNDoc)
+            , assertNotMember "fast discharged by 500 MB/s" E304_UnmeasuredGradable (lintCodes fastBandwidthDoc)
+            , assertNotMember "high-throughput discharged by > 10000 rps" E304_UnmeasuredGradable (lintCodes throughputGtDoc)
+            , assertNotMember "compact discharged by 64-byte on same noun" E304_UnmeasuredGradable (lintCodes compact64ByteDoc)
+            , assertNotMember "compact discharged by allocates 64 bytes" E304_UnmeasuredGradable (lintCodes compactAllocDoc)
+            , assertNotMember "fast discharged by $< 5\\text{ms}$" E304_UnmeasuredGradable (lintCodes fastTexMsDoc)
+            ])
+     ]
+
+-- =============================================================================
 -- Entry Point
 -- =============================================================================
 
@@ -2109,4 +2242,5 @@ main = do
         <> discourseAndAllLintCodeTests
         <> veridicalTclTests
         <> directivesAutoFixAndCliTests
+        <> scaleAndDimensionWitnessTests
     )

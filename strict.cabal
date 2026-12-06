@@ -58,6 +58,7 @@ library
   exposed-modules:
     Strict.Types.Span
     Strict.Config
+    Strict.Semantics.Scale
     Strict.Semantics.Sort
     Strict.Semantics.TCL
     Strict.Semantics.LogicalForm

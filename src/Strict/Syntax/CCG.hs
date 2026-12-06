@@ -898,7 +898,11 @@ applyFunctor lexPol ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
                 if isIdiom
                   then emptyBag
                   else checkModSort fnDrv msSurface nsSurface nsSort msReqSort sp
-              oblBag       = mkModObligation (LocusNominalAdj nsSurface) msMode msSurface (drvSpan fnDrv) sp msWitness
+              dimSortBag   = checkMeasureSortCompatibility fnDrv msSurface nsSurface nsSort msWitness sp
+              reboundBag   =
+                rebindBagWitnesses (LocusEntity (T.toCaseFold nsHeadLemma)) (drvEffects fnDrv)
+                <> drvEffects argDrv
+              oblBag       = mkModObligation (LocusNominalAdj nsHeadLemma nsSurface) msMode msLemma msSurface (drvSpan fnDrv) sp
               att          = ModAttachment msLemma nsHeadLemma AttachN
               nom'         = nom
                 { nsSurface  = surf
@@ -912,7 +916,7 @@ applyFunctor lexPol ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
                  , drvRule = ruleTag
                  , drvSpan = sp
                  , drvSurface = surf
-                 , drvEffects = bag0 <> tclBag <> veridBag <> selBag <> oblBag
+                 , drvEffects = reboundBag <> tclBag <> veridBag <> selBag <> dimSortBag <> oblBag
                  }
              ]
         -- (b2) VP Modifier / Auxiliary: (VP/VP) + VP -> VP  or  VP + (VP\VP) -> VP
@@ -922,7 +926,7 @@ applyFunctor lexPol ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
                 Just PolNeg -> flipPolarity vpPolarity
                 Just PolPos -> vpPolarity
                 Nothing     -> vpPolarity
-              oblBag = mkModObligation (LocusVerbalOrClausal vpPredSurface) msMode msSurface (drvSpan fnDrv) sp msWitness
+              oblBag = mkModObligation (LocusVerbalOrClausal vpPredSurface) msMode msLemma msSurface (drvSpan fnDrv) sp
               obls'  = case msOblique of
                 Just obl -> obl : vpObliques
                 Nothing  -> vpObliques
@@ -960,7 +964,7 @@ applyFunctor lexPol ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
           , msPrecondAdj = m2PrecondAdj
           , msAttaches   = m2Attaches
           } ->
-          let oblBag = mkModObligation (LocusVerbalOrClausal m2Surface) msMode msSurface (drvSpan fnDrv) sp msWitness
+          let oblBag = mkModObligation (LocusVerbalOrClausal m2Surface) msMode msLemma msSurface (drvSpan fnDrv) sp
               att    = ModAttachment msLemma m2Lemma AttachN
               m2'    = m2
                 { msSurface    = surf
@@ -980,7 +984,7 @@ applyFunctor lexPol ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
              ]
         -- (b4) Clausal Adverbial / Preposed Contrastive PP: (S/S) + S -> S
         SemSent sent0 ->
-          let oblBag = mkModObligation (LocusVerbalOrClausal "<clause>") msMode msSurface (drvSpan fnDrv) sp msWitness
+          let oblBag = mkModObligation (LocusVerbalOrClausal "<clause>") msMode msLemma msSurface (drvSpan fnDrv) sp
               sent1  = case msOblique of
                 Just oblPair
                   | fst oblPair == "unlike" -> attachRhetorical RContrast sent0
@@ -1015,28 +1019,33 @@ applyFunctor lexPol ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
     SemPrep prepLemma pMode targetReqSort isMech -> case drvSem argDrv of
       SemNP ent0 _isPre npAtts ->
         let ent = ent0 { entRole = RoleOblique }
-            mWit =
-              if isMech && isGroundedOrPrim (entStatus ent)
-                then Just (WMechanistic surf sp)
+            refinedArgBag =
+              if prepLemma `elem` ["within", "under"]
+                then refineBagBoundUpper (drvEffects argDrv)
+                else drvEffects argDrv
+            prepBag = drvEffects fnDrv <> refinedArgBag
+            hasExistingSymbolWit = any isConcreteSymbolWit (bagWitnesses refinedArgBag)
+            mNewWit =
+              if isMech && entSort ent /= Metric && isGroundedOrPrim (entStatus ent)
+                then Just (WMechanistic LocusClauseEvent surf sp)
                 else case entStatus ent of
                   Grounded sid
-                    | entSort ent == Fault -> Just (WConcreteSymbol sid sp)
-                    | otherwise            -> quantFallback
+                    | entSort ent == Fault && not hasExistingSymbolWit ->
+                        Just (WConcreteSymbol sid LocusClauseEvent sp)
+                    | otherwise -> Nothing
                   BoundAlias _alias sid
-                    | entSort ent == Fault -> Just (WConcreteSymbol sid sp)
-                    | otherwise            -> quantFallback
-                  StdPrimitive {}    -> quantFallback
-                  UnboundMetaphor {} -> quantFallback
-                  AutonymousCode {}  -> quantFallback
-                  Deictic {}         -> quantFallback
-                  OpenTerm {}        -> quantFallback
-            quantFallback = case pMode of
-              EvidentialQuant      -> Just (WQuantitative surf sp)
-              Intersective         -> Nothing
-              SubsectiveGradable   -> Nothing
-              EvaluativeSpeaker    -> Nothing
-              VeridicalModifier {} -> Nothing
-              PrivativeFoil        -> Nothing
+                    | entSort ent == Fault && not hasExistingSymbolWit ->
+                        Just (WConcreteSymbol sid LocusClauseEvent sp)
+                    | otherwise -> Nothing
+                  StdPrimitive {}    -> Nothing
+                  UnboundMetaphor {} -> Nothing
+                  AutonymousCode {}  -> Nothing
+                  Deictic {}         -> Nothing
+                  OpenTerm {}        -> Nothing
+            finalBag = prepBag <> maybe emptyBag emitWitness mNewWit
+            mSpecWit = case mNewWit of
+              Just w  -> Just w
+              Nothing -> findFirstSpecificWitness (bagWitnesses finalBag)
             modSem = ModSem
               { msLemma      = prepLemma <> ":" <> entityCanonicalKey ent
               , msSurface    = surf
@@ -1045,7 +1054,7 @@ applyFunctor lexPol ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
               , msReqAnim    = AnimInanimatePassive
               , msPolarity   = if prepLemma == "without" then Just PolPos else Nothing
               , msPrecondAdj = False
-              , msWitness    = mWit
+              , msWitness    = mSpecWit
               , msOblique    = Just (prepLemma, ent)
               , msAttaches   = npAtts
               }
@@ -1055,7 +1064,7 @@ applyFunctor lexPol ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
                , drvRule = ruleTag
                , drvSpan = sp
                , drvSurface = surf
-               , drvEffects = bag0 <> maybe emptyBag emitWitness mWit
+               , drvEffects = finalBag
                }
            ]
       SemNom {}          -> []
@@ -1166,12 +1175,12 @@ applyFunctor lexPol ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
 
     -- (e) Copula + Predicative Adjective: ((S\NP)/(N/N)) + (N/N) -> (S\NP)
     SemCopulaAdj copPol -> case drvSem argDrv of
-      SemMod ModSem { msLemma, msSurface, msMode, msReqSort, msReqAnim, msPolarity, msPrecondAdj, msWitness, msAttaches } ->
+      SemMod ModSem { msLemma, msSurface, msMode, msReqSort, msReqAnim, msPolarity, msPrecondAdj, msAttaches } ->
         let finalPol = case msPolarity of
               Just PolNeg -> flipPolarity copPol
               Just PolPos -> copPol
               Nothing     -> copPol
-            oblBag = mkModObligation LocusPredicativeAdj msMode msSurface (drvSpan argDrv) sp msWitness
+            oblBag = mkModObligation LocusPredicativeAdj msMode msLemma msSurface (drvSpan argDrv) sp
             vpSem = VPSem
               { vpPredLemma     = "be:" <> msLemma
               , vpPredSurface   = msSurface
@@ -1507,6 +1516,21 @@ applyFunctor lexPol ruleTag _dir _meta resCat fnDrv argDrv sp surf bag0 =
     SemAliasBind    -> []
     SemBindPart {}  -> []
 
+isConcreteSymbolWit :: Witness -> Bool
+isConcreteSymbolWit = \case
+  WConcreteSymbol {} -> True
+  WQuantitative {}   -> False
+  WAsymptotic {}     -> False
+  WMechanistic {}    -> False
+  WPrivativeFoil {}  -> False
+
+findFirstSpecificWitness :: [Witness] -> Maybe Witness
+findFirstSpecificWitness = \case
+  [] -> Nothing
+  (w : ws)
+    | witnessIsSpecific (Just w) -> Just w
+    | otherwise                  -> findFirstSpecificWitness ws
+
 witnessIsSpecific :: Maybe Witness -> Bool
 witnessIsSpecific = \case
   Nothing -> False
@@ -1587,7 +1611,7 @@ composeFunctors ruleTag dir _mOuter mInner xCat zCat outerDrv innerDrv sp surf b
                 Just PolNeg -> flipPolarity vpPolarity
                 Just PolPos -> vpPolarity
                 Nothing     -> vpPolarity
-              oblBag = mkModObligation (LocusVerbalOrClausal vpPredSurface) (msMode m1) (msSurface m1) (drvSpan outerDrv) sp (msWitness m1)
+              oblBag = mkModObligation (LocusVerbalOrClausal vpPredSurface) (msMode m1) (msLemma m1) (msSurface m1) (drvSpan outerDrv) sp
               obls'  = case msOblique m1 of
                 Just obl -> obl : vpObliques
                 Nothing  -> vpObliques
@@ -1621,7 +1645,7 @@ composeFunctors ruleTag dir _mOuter mInner xCat zCat outerDrv innerDrv sp surf b
                 Just PolNeg -> flipPolarity copPol
                 Just PolPos -> copPol
                 Nothing     -> copPol
-              obl1 = mkModObligation (LocusVerbalOrClausal "be") (msMode m1) (msSurface m1) (drvSpan outerDrv) sp (msWitness m1)
+              obl1 = mkModObligation (LocusVerbalOrClausal "be") (msMode m1) (msLemma m1) (msSurface m1) (drvSpan outerDrv) sp
           in [ Deriv
                  { drvCat = Slash dir mInner xCat zCat
                  , drvSem = SemCopulaAdj pol'
@@ -1637,7 +1661,7 @@ composeFunctors ruleTag dir _mOuter mInner xCat zCat outerDrv innerDrv sp surf b
         -- while raw CKY explores it, letting us measure exact spurious ambiguity!
         SemMod m2 ->
           let combinedMode = mergeCollocModes (msMode m1) (msMode m2)
-              obl1 = mkModObligation (LocusVerbalOrClausal (msSurface m2)) (msMode m1) (msSurface m1) (drvSpan outerDrv) sp (msWitness m1)
+              obl1 = mkModObligation (LocusVerbalOrClausal (msSurface m2)) (msMode m1) (msLemma m1) (msSurface m1) (drvSpan outerDrv) sp
               mComp = m2
                 { msLemma      = msLemma m1 <> "+" <> msLemma m2
                 , msSurface    = surf
@@ -1676,7 +1700,7 @@ composeFunctors ruleTag dir _mOuter mInner xCat zCat outerDrv innerDrv sp surf b
     -- (NP/N) + (N/N) -> NP/N  (Determiner + Adjective composition in raw CKY!)
     SemDet detSurf mPol mDeic -> case drvSem innerDrv of
       SemMod m2 ->
-        let obl2 = mkModObligation (LocusVerbalOrClausal "<nominal>") (msMode m2) (msSurface m2) (drvSpan innerDrv) sp (msWitness m2)
+        let obl2 = mkModObligation (LocusVerbalOrClausal "<nominal>") (msMode m2) (msLemma m2) (msSurface m2) (drvSpan innerDrv) sp
             pol' = if msPrecondAdj m2 then Just PolNeg else mPol
         in [ Deriv
                { drvCat = Slash dir mInner xCat zCat
@@ -1774,7 +1798,7 @@ attachEffectsToSentence extraBag = \case
 -- (whose veridical presuppositions are discharged through 'justifyVeridicalTCLWith')
 -- from predicative copular complements and verbal/clausal modification.
 data ObligationLocus
-  = LocusNominalAdj !Text
+  = LocusNominalAdj !Text !Text
   | LocusPredicativeAdj
   | LocusVerbalOrClausal !Text
   deriving stock (Eq, Show)
@@ -1783,21 +1807,22 @@ mkModObligation
   :: ObligationLocus
   -> CollocMode
   -> Text
+  -> Text
   -> Span
   -> Span
-  -> Maybe Witness
   -> CoeffectBag
-mkModObligation locus mode modSurf modSp fullSp mWit =
-  let headSurf = case locus of
-        LocusNominalAdj nSurf  -> nSurf
-        LocusPredicativeAdj    -> "<subject>"
-        LocusVerbalOrClausal t -> t
-      witBag = maybe emptyBag emitWitness mWit
-  in witBag <> case mode of
+mkModObligation locus mode modLemma modSurf modSp fullSp =
+  let (headSurf, oblTarget) = case locus of
+        LocusNominalAdj headLem nSurf -> (nSurf, TargetNominal headLem)
+        LocusPredicativeAdj           -> ("<subject>", TargetClauseEvent)
+        LocusVerbalOrClausal t        -> (t, TargetClauseEvent)
+  in case mode of
        EvaluativeSpeaker ->
-         emitObligation (NeedEvaluativeWitness modSurf modSp headSurf fullSp)
+         let evalReq = lookupEvaluativeRequirement modLemma oblTarget
+         in emitObligation (NeedEvaluativeWitness evalReq modSurf modSp headSurf fullSp)
        SubsectiveGradable ->
-         emitObligation (NeedMeasureWitness modSurf modSp headSurf fullSp)
+         let scaleReq = lookupGradableScale modLemma oblTarget
+         in emitObligation (NeedMeasureWitness scaleReq modSurf modSp headSurf fullSp)
        VeridicalModifier vk -> case locus of
          LocusNominalAdj {} ->
            emptyBag
@@ -1814,6 +1839,51 @@ mkModObligation locus mode modSurf modSp fullSp mWit =
        Intersective    -> emptyBag
        EvidentialQuant -> emptyBag
        PrivativeFoil   -> emptyBag
+
+-- | Schwarzschild (2006) + Andrew Kennedy (1994, 1996) sort-dimension check:
+-- reject non-computational physical dimensions (e.g. Length "12km", Mass "5kg")
+-- directly modifying computational sorts (Component, Data, Container, Process).
+checkMeasureSortCompatibility
+  :: Deriv
+  -> Text
+  -> Text
+  -> OntoSort
+  -> Maybe Witness
+  -> Span
+  -> CoeffectBag
+checkMeasureSortCompatibility modDrv modSurf headSurf headSort mWit fullSp =
+  case mWit of
+    Nothing -> emptyBag
+    Just wit -> case wit of
+      WQuantitative MeasureSpec { msDim } _loc _surf _sp
+        | measureCompatibleWithSort msDim headSort -> emptyBag
+        | otherwise ->
+            emitDiag Diagnostic
+              { diagCode = E301_SelectionalClash
+              , diagSeverity = SevError
+              , diagSpan = fullSp
+              , diagHeadline =
+                  "Dimensional sort clash: measure \"" <> modSurf <> "\" ("
+                  <> renderDimVec msDim <> ") is incompatible with \"" <> headSurf
+                  <> "\" : " <> ontoSortName headSort
+              , diagExplanation =
+                  "By Schwarzschild's (2006) nominal dimension constraints and Andrew Kennedy's "
+                  <> "(1994, 1996) dimensional typing, physical dimension " <> renderDimVec msDim
+                  <> " cannot measure computational sort " <> ontoSortName headSort <> "."
+              , diagAlgorithm = "Schwarzschild Nominal Dimensions & Kennedy Dimension Types (T-Subsort)"
+              , diagPatches =
+                  [ EditPatch
+                      { patchSummary = "Remove dimension-incompatible measure \"" <> modSurf <> "\""
+                      , patchTargetSpan = drvSpan modDrv
+                      , patchReplacement = ""
+                      , patchApplicability = PatchSafe
+                      }
+                  ]
+              }
+      WAsymptotic {}     -> emptyBag
+      WMechanistic {}    -> emptyBag
+      WConcreteSymbol {} -> emptyBag
+      WPrivativeFoil {}  -> emptyBag
 
 -- | Check selectional sort subsumption / Pustejovsky coercion for modifier attachment.
 checkModSort

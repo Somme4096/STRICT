@@ -361,7 +361,7 @@ lintDefaultSeverity = \case
   E301_SelectionalClash       -> SevError
   E302_AnthropomorphicAnimacy -> SevError
   E303_UnwitnessedEvaluative  -> SevError
-  E304_UnmeasuredGradable     -> SevWarning
+  E304_UnmeasuredGradable     -> SevError
   E305_UnlicensedVeridical    -> SevError
   E401_VacuousConditional     -> SevError
   E402_PleonasticPredication  -> SevWarning
@@ -411,8 +411,8 @@ lintFormalRule = \case
   E204_BroadDemonstrative     -> "T-EndophoraUnique (DRS Accessibility)"
   E301_SelectionalClash       -> "T-Subsort (Selectional Lattice Subsumption)"
   E302_AnthropomorphicAnimacy -> "T-TCL-Animacy (Asher TCL Presupposition & GL Qualia)"
-  E303_UnwitnessedEvaluative  -> "T-EvalDischarge (Speaker-Oriented Coeffect)"
-  E304_UnmeasuredGradable     -> "T-DegreeWitness (Relative Gradable Standard)"
+  E303_UnwitnessedEvaluative  -> "T-EvalDischarge (Multidimensional Coeffect & Witness Typing)"
+  E304_UnmeasuredGradable     -> "T-DegreeWitness (Scale Structure, Dimension Algebra & Polarity)"
   E305_UnlicensedVeridical    -> "T-TCL-Veridical (Austin Trouser-Word, TCL Co-Composition & VERUM)"
   E401_VacuousConditional     -> "T-StalnakerInf (Non-Zero Presuppositional Gain)"
   E402_PleonasticPredication  -> "T-NonAnalytic (Cognate Theta-Redundancy)"
@@ -436,8 +436,8 @@ lintCitation = \case
   E204_BroadDemonstrative     -> "King (2001); Kamp & Reyle (1993)"
   E301_SelectionalClash       -> "Pustejovsky (1995)"
   E302_AnthropomorphicAnimacy -> "Asher (2011); Pustejovsky (1995); Silverstein (1976); Dowty (1991); Levin (1993)"
-  E303_UnwitnessedEvaluative  -> "Kamp & Partee (1995); Potts (2005)"
-  E304_UnmeasuredGradable     -> "Kennedy (2007)"
+  E303_UnwitnessedEvaluative  -> "Kamp & Partee (1995), Potts (2005), Sassoon (2013), Kennedy (1994, 1996)"
+  E304_UnmeasuredGradable     -> "Kennedy & McNally (2005), Kennedy (2007), Kennedy (1994, 1996), Sassoon (2010, 2019), Schwarzschild (2006)"
   E305_UnlicensedVeridical    -> "Austin (1962), Pustejovsky (1995), Romero & Han (2004), Partee (2010), Asher (2011), Del Pinal (2015)"
   E401_VacuousConditional     -> "Stalnaker (1978); Grice (1975)"
   E402_PleonasticPredication  -> "Pustejovsky (1995); Grice (1975)"

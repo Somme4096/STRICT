@@ -318,10 +318,6 @@ contractionMap = Map.fromList
 expandContraction :: Text -> Maybe (Text, Text)
 expandContraction w = Map.lookup w contractionMap
 
-measureUnits :: [Text]
-measureUnits =
-  ["ms", "us", "ns", "s", "sec", "bytes", "kb", "mb", "gb", "retries", "threads", "ops", "rps"]
-
 isNumericLiteral :: Text -> Bool
 isNumericLiteral s =
   not (T.null s)
@@ -329,8 +325,14 @@ isNumericLiteral s =
   && T.all (\c -> isDigit c || c == '.') s
   && not ("." `T.isSuffixOf` s)
 
+isNumericMeasureAtom :: Text -> Bool
+isNumericMeasureAtom txt = case parseMeasureToken txt of
+  Right (ParsedQuantitative {}) -> True
+  Right (ParsedAsymptotic {})   -> False
+  Left {}                       -> False
+
 -- | Fuse contractions ("don't" -> "do" + "not") and multi-word quantificational
--- or discourse units ("< 10ms", "< 10 ms", "for example", "known as").
+-- or discourse units ("< 10ms", "< 10 ms", "12 km", "500 MB/s", "for example", "known as").
 -- Operates strictly over 'TokProse' tokens and never strips 'TokInlineCode'/'TokInlineMath'.
 fuseMultiwordExpressions :: [Token] -> [Token]
 fuseMultiwordExpressions = \case
@@ -342,35 +344,35 @@ fuseMultiwordExpressions = \case
         let tAux = Token auxBase auxBase TokProse (tokFocused t) (tokSpan t)
             tNeg = Token negSurf "not" TokProse (tokFocused t) (tokSpan t)
         in tAux : tNeg : fuseMultiwordExpressions ts
-  -- Fuse 3-token comparator + numeric + unit ("<" + "10" + "ms" -> "<10ms")
+  -- Fuse 3-token comparator + numeric + unit ("<" + "10" + "ms" -> "<10ms", ">" + "10" + "s" -> ">10s")
   (t1 : t2 : t3 : ts)
     | isProseToken t1
     , isProseToken t2
     , isProseToken t3
     , tokLower t1 `elem` ["<", "<=", ">", ">=", "~"]
     , isNumericLiteral (tokLower t2)
-    , tokLower t3 `elem` measureUnits ->
+    , isStandaloneMeasureUnit (tokLower t3) ->
         let sp  = mergeSpan (tokSpan t1) (tokSpan t3)
-            sf  = tokSurface t1 <> tokSurface t2 <> tokSurface t3
+            sf  = tokSurface t1 <> " " <> tokSurface t2 <> " " <> tokSurface t3
             foc = tokFocused t1 || tokFocused t2 || tokFocused t3
         in Token sf (T.toCaseFold sf) TokProse foc sp
              : fuseMultiwordExpressions ts
-  -- Fuse comparator + numeric unit ("<" + "10ms" -> "<10ms")
+  -- Fuse comparator + numeric unit ("<" + "10ms" -> "< 10ms")
   (t1 : t2 : ts)
     | isProseToken t1
     , isProseToken t2
     , tokLower t1 `elem` ["<", "<=", ">", ">=", "~"]
-    , isNumericLiteral (tokLower t2) || hasNumericUnit (tokLower t2) ->
+    , isNumericLiteral (tokLower t2) || isNumericMeasureAtom (tokLower t2) ->
         let sp = mergeSpan (tokSpan t1) (tokSpan t2)
-            sf = tokSurface t1 <> tokSurface t2
+            sf = tokSurface t1 <> " " <> tokSurface t2
         in Token sf (T.toCaseFold sf) TokProse (tokFocused t1 || tokFocused t2) sp
              : fuseMultiwordExpressions ts
-  -- Fuse numeric + unit ("10" + "ms" / "retries" / "bytes")
+  -- Fuse numeric + unit ("10" + "ms" / "12" + "km" / "500" + "MB/s" / "64" + "bytes")
   (t1 : t2 : ts)
     | isProseToken t1
     , isProseToken t2
     , isNumericLiteral (tokLower t1)
-    , tokLower t2 `elem` measureUnits ->
+    , isStandaloneMeasureUnit (tokLower t2) ->
         let sp = mergeSpan (tokSpan t1) (tokSpan t2)
             sf = tokSurface t1 <> " " <> tokSurface t2
         in Token sf (T.toCaseFold sf) TokProse (tokFocused t1 || tokFocused t2) sp
@@ -492,9 +494,10 @@ supertagTokenWith lexPol symTbl Token { tokSurface, tokLower, tokKind, tokFocuse
          , lexDeriv (CatN sSort) (SemNom nom) wit
          ]
 
-    -- Inline TeX Math ("$O(n \\log n)$")
-    TokInlineMath ->
-      measureSupertags
+    -- Inline TeX Math ("$O(n \\log n)$", "$< 5\\text{ms}$")
+    TokInlineMath -> case parseMathMeasure tokSurface of
+      Right pm -> measureSupertagsFrom pm
+      Left {}  -> nonMeasureMathSupertags
 
     -- Surface Prose Tokens
     TokProse
@@ -502,9 +505,9 @@ supertagTokenWith lexPol symTbl Token { tokSurface, tokLower, tokKind, tokFocuse
       | tokLower == "," ->
           [ lexDeriv CatComma SemPunct emptyBag ]
 
-      -- 2. Complexity / Quantitative Measure ("O(1)", "<10ms", "3 retries", "404")
-      | isMeasureToken tokLower ->
-          measureSupertags
+      -- 2. Complexity / Quantitative Measure ("O(1)", "<10ms", "12km", "500 MB/s", "3 retries", "404")
+      | Right pm <- parseMeasureToken tokSurface ->
+          measureSupertagsFrom pm
 
       -- 3. Alias Binding Markers ("hereafter", "called", "termed", "known as")
       | tokLower `elem` ["hereafter", "called", "termed", "known as", "named"] ->
@@ -745,11 +748,11 @@ supertagTokenWith lexPol symTbl Token { tokSurface, tokLower, tokKind, tokFocuse
       , msAttaches   = []
       }
 
-    measureSupertags :: [Deriv]
-    measureSupertags =
-      let wit = if "o(" `T.isPrefixOf` tokLower
-                  then WAsymptotic tokSurface tokSpan
-                  else WQuantitative tokSurface tokSpan
+    measureSupertagsFrom :: ParsedMeasure -> [Deriv]
+    measureSupertagsFrom pm =
+      let wit = case pm of
+            ParsedQuantitative spec -> WQuantitative spec LocusClauseEvent tokSurface tokSpan
+            ParsedAsymptotic aSpec  -> WAsymptotic aSpec LocusClauseEvent tokSurface tokSpan
           bag    = emitWitness wit
           modSem = plainMod tokLower EvidentialQuant TopSort AnimInanimatePassive Nothing False (Just wit)
           ent = EntityRef
@@ -767,6 +770,24 @@ supertagTokenWith lexPol symTbl Token { tokSurface, tokLower, tokKind, tokFocuse
          , lexDeriv (CatNP Metric) (SemNP ent False []) bag
          ]
 
+    nonMeasureMathSupertags :: [Deriv]
+    nonMeasureMathSupertags =
+      let modSem = plainMod tokLower Intersective TopSort AnimInanimatePassive Nothing False Nothing
+          ent = EntityRef
+            { entHeadLemma = tokLower
+            , entSurface   = tokSurface
+            , entStatus    = StdPrimitive tokSurface
+            , entSort      = Abstract
+            , entRole      = RoleObj
+            , entMods      = []
+            , entFocus     = focMark
+            , entSpan      = tokSpan
+            }
+      in [ lexDeriv (Slash Bwd (plainSlash TopSort) vpCat vpCat) (SemMod modSem) emptyBag
+         , lexDeriv (Slash Fwd (plainSlash TopSort) (CatN TopSort) (CatN TopSort)) (SemMod modSem) emptyBag
+         , lexDeriv (CatNP Abstract) (SemNP ent False []) emptyBag
+         ]
+
     lexDeriv :: Cat -> SemVal -> CoeffectBag -> Deriv
     lexDeriv cat sem bag = Deriv
       { drvCat     = cat
@@ -776,37 +797,6 @@ supertagTokenWith lexPol symTbl Token { tokSurface, tokLower, tokKind, tokFocuse
       , drvSurface = tokSurface
       , drvEffects = bag
       }
-
-measureUnitSuffixes :: [Text]
-measureUnitSuffixes =
-  [ "ms", "us", "ns", "sec", "s", "kb", "mb", "gb"
-  , "bytes", "retries", "threads", "ops", "rps", "%", "bits", "bit"
-  ]
-
-hasNumericUnit :: Text -> Bool
-hasNumericUnit txt = any matchUnit measureUnitSuffixes
-  where
-    matchUnit unit =
-      unit `T.isSuffixOf` txt
-      && isNumericLiteral (T.strip (T.dropEnd (T.length unit) txt))
-
-stripComparatorPrefix :: Text -> Maybe Text
-stripComparatorPrefix txt
-  | "<=" `T.isPrefixOf` txt = Just (T.drop 2 txt)
-  | ">=" `T.isPrefixOf` txt = Just (T.drop 2 txt)
-  | "<"  `T.isPrefixOf` txt = Just (T.drop 1 txt)
-  | ">"  `T.isPrefixOf` txt = Just (T.drop 1 txt)
-  | "~"  `T.isPrefixOf` txt = Just (T.drop 1 txt)
-  | otherwise               = Nothing
-
-isMeasureToken :: Text -> Bool
-isMeasureToken low
-  | "o(" `T.isPrefixOf` low && ")" `T.isSuffixOf` low = True
-  | Just rest <- stripComparatorPrefix low =
-      isNumericLiteral rest || hasNumericUnit rest
-  | hasNumericUnit low = True
-  | low `elem` ["400", "401", "403", "404", "409", "422", "429", "500", "502", "503", "504"] = True
-  | otherwise = False
 
 discourseAdvMap :: Map Text RhetoricalRel
 discourseAdvMap = Map.fromList
@@ -1389,13 +1379,17 @@ classifyInlineCode symTbl surf low sp
   | Just entry <- lookupCaseExactSymbol surf symTbl =
       let sid = symId entry
           srt = symSort entry
-          wit = if srt == Fault then emitWitness (WConcreteSymbol sid sp) else emptyBag
+          wit = if srt == Fault then emitWitness (WConcreteSymbol sid LocusClauseEvent sp) else emptyBag
       in (Grounded sid, srt, wit)
   | isExprOrValuation surf =
-      let hasNum = T.any isDigit surf
-          srt    = if hasNum then Metric else Data
-          wit    = if hasNum then emitWitness (WQuantitative surf sp) else emptyBag
-      in (StdPrimitive surf, srt, wit)
+      case parseCodeValuationMeasure surf of
+        Right (ParsedQuantitative spec) ->
+          (StdPrimitive surf, Metric, emitWitness (WQuantitative spec LocusClauseEvent surf sp))
+        Right (ParsedAsymptotic aSpec) ->
+          (StdPrimitive surf, Metric, emitWitness (WAsymptotic aSpec LocusClauseEvent surf sp))
+        Left {} ->
+          let srt = if T.any isDigit surf then Metric else Data
+          in (StdPrimitive surf, srt, emptyBag)
   | isEnvOrScreamingConst surf =
       (StdPrimitive surf, Config, emptyBag)
   | isNonIdentifierCodeLiteral surf low =

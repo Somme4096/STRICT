@@ -33,31 +33,43 @@ module Strict.Semantics.Sort
   , VeridicalTarget (..)
   , CollocMode (..)
   , Witness (..)
+  , witnessSurface
+  , rebindWitnessLocus
+  , refineWitnessBoundUpper
+  , measureCompatibleWithSort
   , Obligation (..)
   , CoeffectBag (..)
   , emptyBag
   , emitObligation
   , emitWitness
   , emitDiag
+  , rebindBagWitnesses
+  , refineBagBoundUpper
   , EffectPhase (..)
   , CoeffectState (..)
   , WitnessStrength (..)
   , FoilWitnessState (..)
+  , DischargeOutcome (..)
   , classifyWitnesses
   , classifyPrivativeFoils
   , extractPrivativeFoils
+  , evaluateObligation
   , dischargeCoeffects
   , dischargeClauseEffects
   , dischargeClauseEffectsWithFoils
+  , module Strict.Semantics.Scale
   ) where
 
 import Data.Foldable (find)
+import Data.List (maximumBy)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Ord (comparing)
 import Data.Text (Text)
 import qualified Data.Text as T
+import Strict.Semantics.Scale
 import Strict.Types.Span
 
 -- | Canonical identifier in the static repository signature \Sigma / \Gamma.
@@ -359,21 +371,81 @@ data CollocMode
   deriving stock (Eq, Ord, Show)
 
 -- | Concrete evidential witnesses capable of discharging modifier coeffects.
+-- Quantitative witnesses carry Andrew Kennedy (1994, 1996) dimension vectors,
+-- measurement-theory scale types, bound polarity, and attachment locus.
 data Witness
-  = WQuantitative !Text !Span   -- ^ Numeric/unit bound ("< 5ms", "64 bytes", "3 retries")
-  | WAsymptotic !Text !Span     -- ^ Complexity bound ("O(1)", "O(n log n)")
-  | WMechanistic !Text !Span    -- ^ Instrumental "by/via + grounded mechanism" adjunct
-  | WConcreteSymbol !SymbolId !Span -- ^ Inline code or grounded fault/type witness
-  | WPrivativeFoil !Text !Span  -- ^ Privative contrast foil ("mock", "stub", "virtual", "fake")
+  = WQuantitative !MeasureSpec !WitnessLocus !Text !Span
+    -- ^ Typed numeric/unit bound ("< 5ms", "64 bytes", "500 MB/s", "3 retries")
+  | WAsymptotic !AsympSpec !WitnessLocus !Text !Span
+    -- ^ Typed complexity bound ("O(1)", "O(n log n)")
+  | WMechanistic !WitnessLocus !Text !Span
+    -- ^ Instrumental "by/via + grounded mechanism" adjunct
+  | WConcreteSymbol !SymbolId !WitnessLocus !Span
+    -- ^ Inline code or grounded fault/type witness
+  | WPrivativeFoil !Text !Span
+    -- ^ Privative contrast foil ("mock", "stub", "virtual", "fake")
   deriving stock (Eq, Ord, Show)
+
+-- | Extract the human-readable surface text of a 'Witness'.
+witnessSurface :: Witness -> Text
+witnessSurface = \case
+  WQuantitative _spec _loc surf _sp -> surf
+  WAsymptotic _spec _loc surf _sp   -> surf
+  WMechanistic _loc surf _sp        -> surf
+  WConcreteSymbol (SymbolId s) _loc _sp -> "`" <> s <> "`"
+  WPrivativeFoil surf _sp           -> surf
+
+-- | Re-anchor a witness to a specific syntactic attachment locus (used when
+-- adnominal measures or PPs attach to a head noun so they cannot leak across entities).
+rebindWitnessLocus :: WitnessLocus -> Witness -> Witness
+rebindWitnessLocus loc = \case
+  WQuantitative spec _old surf sp -> WQuantitative spec loc surf sp
+  WAsymptotic spec _old surf sp   -> WAsymptotic spec loc surf sp
+  WMechanistic _old surf sp       -> WMechanistic loc surf sp
+  WConcreteSymbol sid _old sp     -> WConcreteSymbol sid loc sp
+  WPrivativeFoil surf sp          -> WPrivativeFoil surf sp
+
+-- | Upgrade an exact quantitative witness to an upper-bounded witness when
+-- governed by prepositions such as "within" or "under".
+refineWitnessBoundUpper :: Witness -> Witness
+refineWitnessBoundUpper = \case
+  WQuantitative spec@MeasureSpec { msBound } loc surf sp ->
+    WQuantitative (spec { msBound = refineBoundUpper msBound }) loc surf sp
+  WAsymptotic spec loc surf sp -> WAsymptotic spec loc surf sp
+  WMechanistic loc surf sp     -> WMechanistic loc surf sp
+  WConcreteSymbol sid loc sp   -> WConcreteSymbol sid loc sp
+  WPrivativeFoil surf sp       -> WPrivativeFoil surf sp
+
+-- | Schwarzschild (2006) sort-dimension compatibility: physical length, mass,
+-- and temperature dimensions cannot validly measure computational sorts.
+measureCompatibleWithSort :: DimVec -> OntoSort -> Bool
+measureCompatibleWithSort dv srt
+  | not (isPhysicalNonComputationalDim dv) = True
+  | otherwise = case srt of
+      TopSort     -> True
+      Artifact    -> True
+      Abstract    -> True
+      Metric      -> True
+      Eventuality -> True
+      Agent       -> True
+      BotSort     -> False
+      Component   -> False
+      Endpoint    -> False
+      Channel     -> False
+      Data        -> False
+      Container   -> False
+      Config      -> False
+      Process     -> False
+      Fault       -> False
+      Protocol    -> False
 
 -- | Unpaid proof obligations emitted by non-intersective modifiers during
 -- bottom-up categorial composition.
 data Obligation
-  = NeedEvaluativeWitness !Text !Span !Text !Span
-    -- ^ Modifier surface, modifier span, head text, combined span.
-  | NeedMeasureWitness !Text !Span !Text !Span
-    -- ^ Modifier surface, modifier span, head text, combined span.
+  = NeedEvaluativeWitness !EvalRequirement !Text !Span !Text !Span
+    -- ^ Evaluative requirement, modifier surface, modifier span, head text, combined span.
+  | NeedMeasureWitness !ScaleRequirement !Text !Span !Text !Span
+    -- ^ Scale requirement, modifier surface, modifier span, head text, combined span.
   | NeedVeridicalFoil !Text !Span !VeridicalTarget !Span
     -- ^ Modifier surface, modifier span, veridical target locus, combined span.
   | NeedVeridicalVerum !Text !Span !Text !Span
@@ -408,6 +480,16 @@ emitWitness w = CoeffectBag [] [w] []
 emitDiag :: Diagnostic -> CoeffectBag
 emitDiag d = CoeffectBag [] [] [d]
 
+-- | Re-anchor all witnesses inside a 'CoeffectBag' to a target 'WitnessLocus'.
+rebindBagWitnesses :: WitnessLocus -> CoeffectBag -> CoeffectBag
+rebindBagWitnesses loc bag@CoeffectBag { bagWitnesses } =
+  bag { bagWitnesses = map (rebindWitnessLocus loc) bagWitnesses }
+
+-- | Refine all exact quantitative witnesses inside a 'CoeffectBag' to upper bounds.
+refineBagBoundUpper :: CoeffectBag -> CoeffectBag
+refineBagBoundUpper bag@CoeffectBag { bagWitnesses } =
+  bag { bagWitnesses = map refineWitnessBoundUpper bagWitnesses }
+
 -- | Type-level lifecycle phase of a clause's coeffect state.
 data EffectPhase
   = PhaseOpen
@@ -434,9 +516,21 @@ data FoilWitnessState
   | HasPrivativeFoil !(NonEmpty Witness)
   deriving stock (Eq, Show)
 
+-- | Explicit algebraic outcome of checking an 'Obligation' against clause witnesses.
+data DischargeOutcome
+  = DischargedBy !Witness
+  | FailedMissingWitness
+  | FailedDimensionMismatch !DimVec !Witness
+  | FailedScaleTypeInvalid !ScaleType !Witness
+  | FailedPolarityClash !ExpectedPolarity !BoundDir !Witness
+  | FailedAsymptoticIncompatible !AsympSpec !Witness
+  | FailedTargetMismatch !OblTarget !WitnessLocus !Witness
+  | FailedMechanisticOnly !Witness
+  deriving stock (Eq, Show)
+
 -- | Classify a clause's witness bag into its evidential 'WitnessStrength'.
--- Note that 'WPrivativeFoil' is orthogonal and never discharges evaluative or
--- gradable obligations.
+-- Nominal quantitative labels (such as HTTP status codes) and 'WPrivativeFoil'
+-- witnesses never count as quantitative scalar witnesses.
 classifyWitnesses :: [Witness] -> WitnessStrength
 classifyWitnesses ws =
   let (quants, mechs) = foldr partitionWitness ([], []) ws
@@ -447,7 +541,11 @@ classifyWitnesses ws =
          Nothing  -> NoWitness
   where
     partitionWitness w (qs, ms) = case w of
-      WQuantitative {}   -> (w : qs, ms)
+      WQuantitative MeasureSpec { msScaleType } _loc _surf _sp -> case msScaleType of
+        ScaleNominal  -> (qs, w : ms)
+        ScaleOrdinal  -> (w : qs, ms)
+        ScaleInterval -> (w : qs, ms)
+        ScaleRatio    -> (w : qs, ms)
       WAsymptotic {}     -> (w : qs, ms)
       WMechanistic {}    -> (qs, w : ms)
       WConcreteSymbol {} -> (qs, w : ms)
@@ -473,98 +571,159 @@ classifyPrivativeFoils ws =
     Just foils -> HasPrivativeFoil foils
     Nothing    -> NoPrivativeFoil
 
+-- | Internal classification of a single witness against a single obligation.
+data WitnessEvalStep
+  = StepDischarged !Witness
+  | StepRejected !DischargeOutcome
+  | StepOrthogonal
+  deriving stock (Eq, Show)
+
+asympResourceMatches :: AsympResource -> AsympResource -> Bool
+asympResourceMatches req actual = case req of
+  ResUnspecified -> True
+  ResTime -> case actual of
+    ResTime        -> True
+    ResUnspecified -> True
+    ResSpace       -> False
+  ResSpace -> case actual of
+    ResSpace       -> True
+    ResUnspecified -> True
+    ResTime        -> False
+
+checkQuantitativeAxes
+  :: NonEmpty ScaleAxis
+  -> MeasureSpec
+  -> Witness
+  -> WitnessEvalStep
+checkQuantitativeAxes axes MeasureSpec { msDim, msBound } wit =
+  case find (\ScaleAxis { saDim } -> saDim == msDim) (NE.toList axes) of
+    Nothing ->
+      StepRejected (FailedDimensionMismatch msDim wit)
+    Just ScaleAxis { saPolarity } ->
+      if polarityMatches saPolarity msBound
+        then StepDischarged wit
+        else StepRejected (FailedPolarityClash saPolarity msBound wit)
+
+checkAsympConstraint :: AsympConstraint -> AsympSpec -> Witness -> WitnessEvalStep
+checkAsympConstraint constraint spec@AsympSpec { asClass, asResource } wit =
+  case constraint of
+    AsympDisallowed ->
+      StepRejected (FailedAsymptoticIncompatible spec wit)
+    AsympAnyClass reqRes ->
+      if asympResourceMatches reqRes asResource
+        then StepDischarged wit
+        else StepRejected (FailedAsymptoticIncompatible spec wit)
+    AsympMaxClass reqRes maxCls ->
+      if asympResourceMatches reqRes asResource && asClass <= maxCls
+        then StepDischarged wit
+        else StepRejected (FailedAsymptoticIncompatible spec wit)
+
+failurePriority :: DischargeOutcome -> Int
+failurePriority = \case
+  FailedPolarityClash {}          -> 6
+  FailedAsymptoticIncompatible {} -> 5
+  FailedDimensionMismatch {}      -> 4
+  FailedScaleTypeInvalid {}       -> 3
+  FailedTargetMismatch {}         -> 2
+  FailedMechanisticOnly {}        -> 1
+  FailedMissingWitness            -> 0
+  DischargedBy {}                 -> 0
+
+-- | Evaluate a single 'Obligation' against all witnesses in scope, returning
+-- an explicit 'DischargeOutcome' naming either the discharging witness or the
+-- highest-priority failure reason.
+evaluateObligation :: [Witness] -> Obligation -> DischargeOutcome
+evaluateObligation ws obl =
+  case obl of
+    NeedMeasureWitness ScaleRequirement { srAxes, srAsymp, srTarget } _modSurf _modSp _headTxt _fullSp ->
+      pickOutcome (map (evalForMeasure srAxes srAsymp srTarget) ws)
+    NeedEvaluativeWitness EvalRequirement { erDomain, erAxes, erAsymp, erTarget } _modSurf _modSp _headTxt _fullSp ->
+      pickOutcome (map (evalForEval erDomain erAxes erAsymp erTarget) ws)
+    NeedVeridicalFoil {} ->
+      case classifyPrivativeFoils ws of
+        HasPrivativeFoil foils -> DischargedBy (NE.head foils)
+        NoPrivativeFoil        -> FailedMissingWitness
+    NeedVeridicalVerum {} ->
+      FailedMissingWitness
+  where
+    pickOutcome :: [WitnessEvalStep] -> DischargeOutcome
+    pickOutcome steps =
+      let (discharged, rejected) = foldr splitStep ([], []) steps
+      in case discharged of
+           (firstGood : _restGood) -> DischargedBy firstGood
+           [] -> case rejected of
+             [] -> FailedMissingWitness
+             (r : rs) -> maximumBy (comparing failurePriority) (r : rs)
+
+    splitStep step (ds, rs) = case step of
+      StepDischarged w -> (w : ds, rs)
+      StepRejected r   -> (ds, r : rs)
+      StepOrthogonal   -> (ds, rs)
+
+    evalForMeasure :: NonEmpty ScaleAxis -> AsympConstraint -> OblTarget -> Witness -> WitnessEvalStep
+    evalForMeasure axes asympReq target wit = case wit of
+      WPrivativeFoil {} -> StepOrthogonal
+      WMechanistic {}   -> StepRejected (FailedMechanisticOnly wit)
+      WConcreteSymbol {} -> StepRejected (FailedMechanisticOnly wit)
+      WQuantitative spec@MeasureSpec { msScaleType } locus _surf _sp
+        | not (locusMatchesTarget locus target) ->
+            StepRejected (FailedTargetMismatch target locus wit)
+        | otherwise -> case msScaleType of
+            ScaleNominal  -> StepRejected (FailedScaleTypeInvalid ScaleNominal wit)
+            ScaleOrdinal  -> checkQuantitativeAxes axes spec wit
+            ScaleInterval -> checkQuantitativeAxes axes spec wit
+            ScaleRatio    -> checkQuantitativeAxes axes spec wit
+      WAsymptotic spec locus _surf _sp
+        | not (locusMatchesTarget locus target) ->
+            StepRejected (FailedTargetMismatch target locus wit)
+        | otherwise -> checkAsympConstraint asympReq spec wit
+
+    evalForEval :: EvalDomain -> NonEmpty ScaleAxis -> AsympConstraint -> OblTarget -> Witness -> WitnessEvalStep
+    evalForEval domain axes asympReq target wit = case wit of
+      WPrivativeFoil {} -> StepOrthogonal
+      WMechanistic locus _surf _sp
+        | locusMatchesTarget locus target -> StepDischarged wit
+        | otherwise -> StepRejected (FailedTargetMismatch target locus wit)
+      WConcreteSymbol _sid locus _sp
+        | locusMatchesTarget locus target -> StepDischarged wit
+        | otherwise -> StepRejected (FailedTargetMismatch target locus wit)
+      WQuantitative spec@MeasureSpec { msScaleType } locus _surf _sp
+        | not (locusMatchesTarget locus target) ->
+            StepRejected (FailedTargetMismatch target locus wit)
+        | otherwise -> case msScaleType of
+            ScaleNominal -> case domain of
+              EvalFaultTolerance     -> StepDischarged wit
+              EvalOperationalGeneral -> StepRejected (FailedScaleTypeInvalid ScaleNominal wit)
+            ScaleOrdinal  -> checkQuantitativeAxes axes spec wit
+            ScaleInterval -> checkQuantitativeAxes axes spec wit
+            ScaleRatio    -> checkQuantitativeAxes axes spec wit
+      WAsymptotic spec locus _surf _sp
+        | not (locusMatchesTarget locus target) ->
+            StepRejected (FailedTargetMismatch target locus wit)
+        | otherwise -> checkAsympConstraint asympReq spec wit
+
 -- | Discharge open coeffect obligations into final diagnostics using an
 -- indexed phase transition from 'PhaseOpen' to 'PhaseDischarged'.
 dischargeCoeffects :: CoeffectState 'PhaseOpen -> CoeffectState 'PhaseDischarged
 dischargeCoeffects (OpenCoeffects CoeffectBag { bagObligations, bagWitnesses, bagDiagnostics }) =
-  let strength  = classifyWitnesses bagWitnesses
-      foilState = classifyPrivativeFoils bagWitnesses
-  in DischargedCoeffects (bagDiagnostics <> concatMap (checkObl strength foilState) bagObligations)
+  let foilState = classifyPrivativeFoils bagWitnesses
+  in DischargedCoeffects (bagDiagnostics <> concatMap (checkObl bagWitnesses foilState) bagObligations)
   where
-    strengthDischargesEval :: WitnessStrength -> Bool
-    strengthDischargesEval = \case
-      NoWitness              -> False
-      MechanisticOnly {}     -> True
-      QuantitativeCapable {} -> True
-
-    strengthDischargesMeasure :: WitnessStrength -> Bool
-    strengthDischargesMeasure = \case
-      NoWitness              -> False
-      MechanisticOnly {}     -> False
-      QuantitativeCapable {} -> True
-
     foilDischargesTrouser :: FoilWitnessState -> Bool
     foilDischargesTrouser = \case
       NoPrivativeFoil     -> False
       HasPrivativeFoil {} -> True
 
-    checkObl :: WitnessStrength -> FoilWitnessState -> Obligation -> [Diagnostic]
-    checkObl strength foilState = \case
-      NeedEvaluativeWitness oblModifier oblModSpan oblHeadText oblFullSpan
-        | strengthDischargesEval strength -> []
-        | otherwise ->
-            [ Diagnostic
-                { diagCode = E303_UnwitnessedEvaluative
-                , diagSeverity = SevError
-                , diagSpan = oblModSpan
-                , diagHeadline =
-                    "Unwitnessed evaluative modifier \"" <> oblModifier
-                    <> "\" on \"" <> oblHeadText <> "\""
-                , diagExplanation =
-                    "Speaker-oriented evaluative modifier (\"" <> oblModifier
-                    <> "\", mode = EvaluativeSpeaker) introduces an ungrounded degree "
-                    <> "standard \\theta_vague without a quantitative bound or mechanistic "
-                    <> "by/via witness in the minimal governing clause."
-                , diagAlgorithm = "Graded Coeffect Discharge (T-EvalDischarge)"
-                , diagPatches =
-                    [ EditPatch
-                        { patchSummary = "Elide evaluative modifier \"" <> oblModifier <> "\""
-                        , patchTargetSpan = oblModSpan
-                        , patchReplacement = ""
-                        , patchApplicability = PatchSafe
-                        }
-                    , EditPatch
-                        { patchSummary = "Supply a concrete mechanism or bound witness"
-                        , patchTargetSpan = oblFullSpan
-                        , patchReplacement = oblHeadText <> " (within <bound> via `<symbol>`)"
-                        , patchApplicability = PatchPlaceholder
-                        }
-                    ]
-                }
-            ]
-      NeedMeasureWitness oblModifier oblModSpan oblHeadText oblFullSpan
-        | strengthDischargesMeasure strength -> []
-        | otherwise ->
-            [ Diagnostic
-                { diagCode = E304_UnmeasuredGradable
-                , diagSeverity = SevWarning
-                , diagSpan = oblModSpan
-                , diagHeadline =
-                    "Unmeasured relative gradable modifier \"" <> oblModifier
-                    <> "\" on \"" <> oblHeadText <> "\""
-                , diagExplanation =
-                    "Subsective gradable predicate (\"" <> oblModifier
-                    <> "\", Kennedy 2007 relative standard) lacks an explicit comparison "
-                    <> "class, numeric threshold, or asymptotic complexity witness (e.g. O(1), < 10ms)."
-                , diagAlgorithm = "Graded Coeffect Discharge (T-DegreeWitness)"
-                , diagPatches =
-                    [ EditPatch
-                        { patchSummary =
-                            "Replace vague gradable \"" <> oblModifier <> "\" with explicit bound"
-                        , patchTargetSpan = oblFullSpan
-                        , patchReplacement =
-                            T.strip oblHeadText <> " (<metric bound>)"
-                        , patchApplicability = PatchPlaceholder
-                        }
-                    , EditPatch
-                        { patchSummary = "Delete unmeasured modifier \"" <> oblModifier <> "\""
-                        , patchTargetSpan = oblModSpan
-                        , patchReplacement = ""
-                        , patchApplicability = PatchSafe
-                        }
-                    ]
-                }
-            ]
+    checkObl :: [Witness] -> FoilWitnessState -> Obligation -> [Diagnostic]
+    checkObl ws foilState obl = case obl of
+      NeedEvaluativeWitness req@EvalRequirement { erDomain, erAxes } oblModifier oblModSpan oblHeadText oblFullSpan ->
+        case evaluateObligation ws obl of
+          DischargedBy {} -> []
+          failure -> [renderEvalFailure req erDomain erAxes oblModifier oblModSpan oblHeadText oblFullSpan failure]
+      NeedMeasureWitness req oblModifier oblModSpan oblHeadText oblFullSpan ->
+        case evaluateObligation ws obl of
+          DischargedBy {} -> []
+          failure -> [renderMeasureFailure req oblModifier oblModSpan oblHeadText oblFullSpan failure]
       NeedVeridicalFoil oblModifier oblModSpan oblTarget oblFullSpan
         | foilDischargesTrouser foilState -> []
         | otherwise -> case oblTarget of
@@ -654,6 +813,190 @@ dischargeCoeffects (OpenCoeffects CoeffectBag { bagObligations, bagWitnesses, ba
                 ]
             }
         ]
+
+    renderEvalFailure
+      :: EvalRequirement
+      -> EvalDomain
+      -> NonEmpty ScaleAxis
+      -> Text
+      -> Span
+      -> Text
+      -> Span
+      -> DischargeOutcome
+      -> Diagnostic
+    renderEvalFailure _req domain axes oblModifier oblModSpan oblHeadText oblFullSpan outcome =
+      let allowedDims = T.intercalate ", " [renderDimVec (saDim a) | a <- NE.toList axes]
+          (headline, explanation) = case outcome of
+            FailedDimensionMismatch actualDim wit ->
+              ( "Incommensurable witness \"" <> witnessSurface wit <> "\" (" <> renderDimVec actualDim
+                <> ") for evaluative modifier \"" <> oblModifier <> "\" on \"" <> oblHeadText <> "\""
+              , "Under Andrew Kennedy's (1994, 1996) dimensional typing and Sassoon's (2013) "
+                <> "multidimensional adjective typology, \"" <> oblModifier <> "\" ("
+                <> renderEvalDomain domain <> ") accepts a grounded mechanism or a metric on ["
+                <> allowedDims <> "], but candidate witness \"" <> witnessSurface wit
+                <> "\" has incompatible dimension " <> renderDimVec actualDim <> "."
+              )
+            FailedScaleTypeInvalid st wit ->
+              ( "Non-scalar witness \"" <> witnessSurface wit <> "\" (" <> renderScaleType st
+                <> ") cannot discharge evaluative modifier \"" <> oblModifier <> "\" on \"" <> oblHeadText <> "\""
+              , "By measurement-theory scale typing (Sassoon 2019), \"" <> witnessSurface wit
+                <> "\" is a " <> renderScaleType st <> " identifier rather than a ratio/interval bound "
+                <> "or mechanistic witness for \"" <> oblModifier <> "\"."
+              )
+            FailedPolarityClash expectedPol actualDir wit ->
+              ( "Polarity clash: witness \"" <> witnessSurface wit <> "\" (" <> renderBoundDir actualDir
+                <> ") contradicts evaluative modifier \"" <> oblModifier <> "\" on \"" <> oblHeadText <> "\""
+              , "By Kennedy & McNally (2005) and Sassoon (2010) scalar polarity, \"" <> oblModifier
+                <> "\" requires a " <> renderExpectedPolarity expectedPol <> " witness, but \""
+                <> witnessSurface wit <> "\" asserts a " <> renderBoundDir actualDir <> "."
+              )
+            FailedAsymptoticIncompatible aSpec wit ->
+              ( "Incompatible complexity witness \"" <> witnessSurface wit <> "\" (" <> renderAsympSpec aSpec
+                <> ") for evaluative modifier \"" <> oblModifier <> "\" on \"" <> oblHeadText <> "\""
+              , "Asymptotic witness \"" <> witnessSurface wit <> "\" (" <> renderAsympSpec aSpec
+                <> ") fails the complexity/resource admissibility bound required to justify \""
+                <> oblModifier <> "\"."
+              )
+            FailedTargetMismatch expectedTarget actualLoc wit ->
+              ( "Misscoped witness \"" <> witnessSurface wit <> "\" on " <> renderWitnessLocus actualLoc
+                <> " cannot discharge \"" <> oblModifier <> "\" on " <> renderOblTarget expectedTarget
+              , "Candidate witness \"" <> witnessSurface wit <> "\" attaches to " <> renderWitnessLocus actualLoc
+                <> " rather than " <> renderOblTarget expectedTarget
+                <> ", leaving \"" <> oblModifier <> "\" unwitnessed."
+              )
+            FailedMechanisticOnly wit ->
+              ( "Insufficient witness \"" <> witnessSurface wit <> "\" for evaluative modifier \""
+                <> oblModifier <> "\" on \"" <> oblHeadText <> "\""
+              , "Candidate witness \"" <> witnessSurface wit <> "\" does not satisfy \""
+                <> oblModifier <> "\"."
+              )
+            FailedMissingWitness ->
+              ( "Unwitnessed evaluative modifier \"" <> oblModifier
+                <> "\" on \"" <> oblHeadText <> "\""
+              , "Speaker-oriented evaluative modifier (\"" <> oblModifier
+                <> "\", mode = EvaluativeSpeaker, domain = " <> renderEvalDomain domain
+                <> ") introduces an ungrounded degree standard \\theta_vague without a valid "
+                <> "quantitative bound or mechanistic by/via witness in the minimal governing clause."
+              )
+            DischargedBy {} ->
+              ( "Unwitnessed evaluative modifier \"" <> oblModifier
+                <> "\" on \"" <> oblHeadText <> "\""
+              , "Speaker-oriented evaluative modifier (\"" <> oblModifier <> "\") requires a witness."
+              )
+      in Diagnostic
+           { diagCode = E303_UnwitnessedEvaluative
+           , diagSeverity = SevError
+           , diagSpan = oblModSpan
+           , diagHeadline = headline
+           , diagExplanation = explanation
+           , diagAlgorithm = "Graded Coeffect & Dimensional Discharge (T-EvalDischarge)"
+           , diagPatches =
+               [ EditPatch
+                   { patchSummary = "Elide evaluative modifier \"" <> oblModifier <> "\""
+                   , patchTargetSpan = oblModSpan
+                   , patchReplacement = ""
+                   , patchApplicability = PatchSafe
+                   }
+               , EditPatch
+                   { patchSummary = "Supply a concrete mechanism or bound witness"
+                   , patchTargetSpan = oblFullSpan
+                   , patchReplacement = oblHeadText <> " (within <bound> via `<symbol>`)"
+                   , patchApplicability = PatchPlaceholder
+                   }
+               ]
+           }
+
+    renderMeasureFailure
+      :: ScaleRequirement
+      -> Text
+      -> Span
+      -> Text
+      -> Span
+      -> DischargeOutcome
+      -> Diagnostic
+    renderMeasureFailure req oblModifier oblModSpan oblHeadText oblFullSpan outcome =
+      let reqDesc = renderScaleRequirement req
+          (headline, explanation) = case outcome of
+            FailedDimensionMismatch actualDim wit ->
+              ( "Incommensurable witness \"" <> witnessSurface wit <> "\" (" <> renderDimVec actualDim
+                <> ") for gradable modifier \"" <> oblModifier <> "\" on \"" <> oblHeadText <> "\""
+              , "Under Kennedy & McNally's (2005) scale structure and Andrew Kennedy's (1994, 1996) "
+                <> "dimensional algebra, \"" <> oblModifier <> "\" requires a degree witness on "
+                <> reqDesc <> ", but candidate witness \"" <> witnessSurface wit
+                <> "\" has incompatible dimension " <> renderDimVec actualDim <> "."
+              )
+            FailedScaleTypeInvalid st wit ->
+              ( "Non-scalar witness \"" <> witnessSurface wit <> "\" (" <> renderScaleType st
+                <> ") cannot measure gradable modifier \"" <> oblModifier <> "\" on \"" <> oblHeadText <> "\""
+              , "By measurement theory (Krantz et al. 1971, Sassoon 2019), \"" <> witnessSurface wit
+                <> "\" is a " <> renderScaleType st <> " code rather than a quantitative degree on "
+                <> reqDesc <> "."
+              )
+            FailedPolarityClash expectedPol actualDir wit ->
+              ( "Polarity clash: witness \"" <> witnessSurface wit <> "\" (" <> renderBoundDir actualDir
+                <> ") contradicts gradable modifier \"" <> oblModifier <> "\" on \"" <> oblHeadText <> "\""
+              , "By Kennedy & McNally (2005) and Sassoon (2010) antonym polarity, \"" <> oblModifier
+                <> "\" requires a " <> renderExpectedPolarity expectedPol <> " witness on "
+                <> reqDesc <> ", but \"" <> witnessSurface wit <> "\" states a "
+                <> renderBoundDir actualDir <> "."
+              )
+            FailedAsymptoticIncompatible aSpec wit ->
+              ( "Incompatible complexity witness \"" <> witnessSurface wit <> "\" (" <> renderAsympSpec aSpec
+                <> ") for gradable modifier \"" <> oblModifier <> "\" on \"" <> oblHeadText <> "\""
+              , "Asymptotic witness \"" <> witnessSurface wit <> "\" (" <> renderAsympSpec aSpec
+                <> ") does not satisfy the complexity/resource scale required by \"" <> oblModifier
+                <> "\" (" <> reqDesc <> ")."
+              )
+            FailedTargetMismatch expectedTarget actualLoc wit ->
+              ( "Misscoped witness \"" <> witnessSurface wit <> "\" on " <> renderWitnessLocus actualLoc
+                <> " cannot measure \"" <> oblModifier <> "\" on " <> renderOblTarget expectedTarget
+              , "Candidate witness \"" <> witnessSurface wit <> "\" attaches to " <> renderWitnessLocus actualLoc
+                <> " rather than " <> renderOblTarget expectedTarget
+                <> ", leaving \"" <> oblModifier <> "\" unmeasured on " <> reqDesc <> "."
+              )
+            FailedMechanisticOnly wit ->
+              ( "Unmeasured relative gradable modifier \"" <> oblModifier
+                <> "\" on \"" <> oblHeadText <> "\" (mechanistic witness \"" <> witnessSurface wit <> "\" is not quantitative)"
+              , "Subsective gradable predicate (\"" <> oblModifier
+                <> "\", Kennedy 2007 relative standard) requires a quantitative or asymptotic degree "
+                <> "witness on " <> reqDesc <> ", not merely mechanistic witness \"" <> witnessSurface wit <> "\"."
+              )
+            FailedMissingWitness ->
+              ( "Unmeasured relative gradable modifier \"" <> oblModifier
+                <> "\" on \"" <> oblHeadText <> "\""
+              , "Subsective gradable predicate (\"" <> oblModifier
+                <> "\", Kennedy & McNally 2005, Kennedy 2007 relative standard) lacks a commensurable "
+                <> "quantitative threshold or asymptotic complexity witness on " <> reqDesc <> "."
+              )
+            DischargedBy {} ->
+              ( "Unmeasured relative gradable modifier \"" <> oblModifier
+                <> "\" on \"" <> oblHeadText <> "\""
+              , "Subsective gradable predicate (\"" <> oblModifier <> "\") requires a measure witness."
+              )
+      in Diagnostic
+           { diagCode = E304_UnmeasuredGradable
+           , diagSeverity = SevError
+           , diagSpan = oblModSpan
+           , diagHeadline = headline
+           , diagExplanation = explanation
+           , diagAlgorithm = "Graded Coeffect & Dimensional Discharge (T-DegreeWitness)"
+           , diagPatches =
+               [ EditPatch
+                   { patchSummary =
+                       "Replace vague gradable \"" <> oblModifier <> "\" with explicit bound"
+                   , patchTargetSpan = oblFullSpan
+                   , patchReplacement =
+                       T.strip oblHeadText <> " (<metric bound>)"
+                   , patchApplicability = PatchPlaceholder
+                   }
+               , EditPatch
+                   { patchSummary = "Delete unmeasured modifier \"" <> oblModifier <> "\""
+                   , patchTargetSpan = oblModSpan
+                   , patchReplacement = ""
+                   , patchApplicability = PatchSafe
+                   }
+               ]
+           }
 
 -- | Clausal boundary discharge rule (T-EvalDischarge, T-DegreeWitness, T-TCL-Veridical):
 -- Quantitative or asymptotic witnesses discharge both SubsectiveGradable and
