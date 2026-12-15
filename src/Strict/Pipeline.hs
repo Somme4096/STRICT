@@ -8,6 +8,9 @@ module Strict.Pipeline
   , SignatureCheckError (..)
   , renderSignatureCheckError
   , validateSymbolTable
+  , DocumentParseError (..)
+  , renderDocumentParseError
+  , parseDocument
   , PipelineError (..)
   , renderPipelineError
   , ParserChoice (..)
@@ -55,12 +58,14 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import Strict.Config
-  ( RulePolicy
+  ( LatexPolicy
+  , RulePolicy
   , SectionPolicy (..)
   , StrictConfig (..)
   , applyRulePolicy
   , defaultStrictConfig
   , defaultThresholdConfig
+  , emptyLatexPolicy
   , emptyLexiconPolicy
   , isRuleForbidden
   )
@@ -69,14 +74,31 @@ import Strict.Discourse.CenteringQUD
   , SegmentStep (..)
   , SentenceTrace (..)
   , analyzeSectionDiscourse
-  , analyzeSectionDiscourseWith
+  , analyzeSectionDiscourseFor
   )
 import Strict.Discourse.EntityGrid
   ( EntityGridResult (..)
   , analyzeEntityGridSegmented
   , renderEntityGridTable
   )
+import Strict.Document.Types
+  ( DirectiveScope (..)
+  , DocumentFormat (..)
+  , ParsedDocument (..)
+  , ParsedSection (..)
+  , SuppressionDirective (..)
+  , detectDocumentFormat
+  , psecLevel
+  , psecTitle
+  , psecTitleSpan
+  )
 import Strict.Env.SymbolTable (SymbolEntry (..), SymbolTable (..))
+import Strict.LaTeX.Parser
+  ( LaTeXParseError (..)
+  , latexErrorSpan
+  , parseLaTeXDocumentWith
+  , renderLaTeXParseError
+  )
 import Strict.Lexicon.Supertagger
   ( SegmentBoundary (..)
   , SegmentedSentence (..)
@@ -85,18 +107,12 @@ import Strict.Lexicon.Supertagger
   , tokenizeProseSegments
   )
 import Strict.Markdown.CommonMark
-  ( DirectiveScope (..)
-  , MarkdownParseError (..)
-  , ParsedMarkdown (..)
-  , ParsedSection (..)
-  , SuppressionDirective (..)
+  ( MarkdownParseError (..)
+  , markdownToParsedDocument
   , parseCommonMarkDocument
-  , psecLevel
-  , psecTitle
-  , psecTitleSpan
   , renderMarkdownParseError
   )
-import Strict.Pragmatics.Informativeness (checkSentenceInformativeness)
+import Strict.Pragmatics.Informativeness (checkSentenceInformativenessFor)
 import Strict.Semantics.LogicalForm (SentenceLF, sentenceSemSig)
 import Strict.Semantics.Sort (unSymbolId)
 import Strict.Structure.SectionTree
@@ -121,7 +137,7 @@ import Strict.Syntax.ChartNF
   , parseSentenceChartNFWith
   , poPrimaryLF
   )
-import Strict.Syntax.Quotation (analyzeAndUnwrapSentenceQuotesWith)
+import Strict.Syntax.Quotation (analyzeAndUnwrapSentenceQuotesFor)
 import Strict.Syntax.ShiftReduce
   ( BeamWidth
   , SROutcome (..)
@@ -173,10 +189,41 @@ validateSymbolTable fp symTbl
   | Map.null (stByExact symTbl) = Left (EmptyExogenousSignature fp)
   | otherwise                   = Right (NonEmptySymbolTable symTbl)
 
+-- | Format-dispatched frontend syntax error sum covering CommonMark and LaTeX.
+data DocumentParseError
+  = DocMarkdownParseError !MarkdownParseError
+  | DocLaTeXParseError !LaTeXParseError
+  deriving stock (Eq, Show)
+
+-- | Render a 'DocumentParseError' into human-readable diagnostic text.
+renderDocumentParseError :: DocumentParseError -> Text
+renderDocumentParseError = \case
+  DocMarkdownParseError mdErr -> renderMarkdownParseError mdErr
+  DocLaTeXParseError texErr   -> renderLaTeXParseError texErr
+
+-- | Dispatch a source document by path extension into either the tagless-final
+-- CommonMark frontend or the modal LaTeX frontend.
+parseDocument
+  :: LatexPolicy
+  -> FilePath
+  -> Text
+  -> Either DocumentParseError ParsedDocument
+parseDocument latexPol fp docText =
+  case detectDocumentFormat fp of
+    FormatMarkdown ->
+      case parseCommonMarkDocument fp docText of
+        Left mdErr -> Left (DocMarkdownParseError mdErr)
+        Right pm   -> Right (markdownToParsedDocument pm)
+    FormatLaTeX ->
+      case parseLaTeXDocumentWith latexPol fp docText of
+        Left texErr -> Left (DocLaTeXParseError texErr)
+        Right pd    -> Right pd
+
 -- | Explicit sum of pre-analysis pipeline failures.
 data PipelineError
   = PipeEmptySignature !SignatureCheckError
   | PipeMarkdownError !MarkdownParseError
+  | PipeLaTeXError !LaTeXParseError
   deriving stock (Eq, Show)
 
 -- | Render a 'PipelineError' into human-readable text.
@@ -184,6 +231,7 @@ renderPipelineError :: PipelineError -> Text
 renderPipelineError = \case
   PipeEmptySignature sigErr -> renderSignatureCheckError sigErr
   PipeMarkdownError mdErr   -> renderMarkdownParseError mdErr
+  PipeLaTeXError texErr     -> renderLaTeXParseError texErr
 
 data ParserChoice
   = UseChartNF
@@ -359,29 +407,40 @@ emptyFailureReport fp symCount diags = FileReport
   , frUnusedDirectives = []
   }
 
-mkCommonMarkSyntaxDiag :: MarkdownParseError -> Diagnostic
-mkCommonMarkSyntaxDiag mdErr =
-  let fp = case mdErr of
-        CommonMarkSyntaxError errFp _msg -> errFp
-  in Diagnostic
-       { diagCode        = E101_QuotationalAbuse
-       , diagSeverity    = SevError
-       , diagSpan        = dummySpan fp
-       , diagHeadline    = "CommonMark syntax error while parsing Markdown document"
-       , diagExplanation = renderMarkdownParseError mdErr
-       , diagAlgorithm   = "CommonMark Tagless-Final Parser"
-       , diagPatches     = []
-       }
+mkDocumentSyntaxDiag :: DocumentParseError -> Diagnostic
+mkDocumentSyntaxDiag = \case
+  DocMarkdownParseError mdErr ->
+    let fp = case mdErr of
+          CommonMarkSyntaxError errFp _msg -> errFp
+    in Diagnostic
+         { diagCode        = E101_QuotationalAbuse
+         , diagSeverity    = SevError
+         , diagSpan        = dummySpan fp
+         , diagHeadline    = "CommonMark syntax error while parsing Markdown document"
+         , diagExplanation = renderMarkdownParseError mdErr
+         , diagAlgorithm   = "CommonMark Tagless-Final Parser"
+         , diagPatches     = []
+         }
+  DocLaTeXParseError texErr ->
+    Diagnostic
+      { diagCode        = E101_QuotationalAbuse
+      , diagSeverity    = SevError
+      , diagSpan        = latexErrorSpan texErr
+      , diagHeadline    = "LaTeX structural syntax error while parsing .tex document"
+      , diagExplanation = renderLaTeXParseError texErr
+      , diagAlgorithm   = "Modal LaTeX Structural Parser"
+      , diagPatches     = []
+      }
 
 -- | Execute the full STRICT type-checking & static-analysis pipeline on a
 -- validated non-empty exogenous symbol table, returning 'Left' on CommonMark
--- syntax failure.
+-- or LaTeX syntax failure.
 analyzeSignedDocument
   :: PipelineConfig
   -> NonEmptySymbolTable
   -> FilePath
   -> Text
-  -> Either MarkdownParseError FileReport
+  -> Either DocumentParseError FileReport
 analyzeSignedDocument
   PipelineConfig
     { pcParser
@@ -394,8 +453,9 @@ analyzeSignedDocument
   (NonEmptySymbolTable symTbl)
   fp
   docText = do
-    pm <- parseCommonMarkDocument fp docText
-    let thresh  = scThresholds pcStrictConfig
+    pd <- parseDocument (scLatex pcStrictConfig) fp docText
+    let docFmt  = pdFormat pd
+        thresh  = scThresholds pcStrictConfig
         rulePol = scRules pcStrictConfig
         secPol  = scSections pcStrictConfig
         rawSections =
@@ -405,11 +465,11 @@ analyzeSignedDocument
               , rsTitleSpan = psecTitleSpan ps
               , rsSegments  = psecSegments ps
               }
-          | ps <- pmSections pm
+          | ps <- pdSections pd
           , not (shouldIgnoreSection secPol (psecTitle ps))
           ]
         roledSecs   = assignEffectiveRoles rawSections
-        secAnalyses = map (uncurry (analyzeOneSection pcStrictConfig symTbl)) roledSecs
+        secAnalyses = map (uncurry (analyzeOneSection docFmt pcStrictConfig symTbl)) roledSecs
 
         treeInputs =
           [ ( saRawSection sa
@@ -428,14 +488,15 @@ analyzeSignedDocument
 
         rawDiags =
           dedupDiags
-            $ concatMap saDiagnostics secAnalyses
+            $ pdDiagnostics pd
+            <> concatMap saDiagnostics secAnalyses
             <> srDiagnostics structRes
 
         DirectiveEvalResult
           { derKeptDiagnostics
           , derUnused
           , derSelectorDiags
-          } = applyInlineDirectivesDetailed rulePol (pmDirectives pm) rawDiags
+          } = applyInlineDirectivesDetailed rulePol (pdDirectives pd) rawDiags
 
         policiedDiags = applyRulePolicy rulePol derKeptDiagnostics
         unusedDiags   =
@@ -459,8 +520,8 @@ analyzeSignedDocument
       let low = T.toCaseFold (T.strip title)
       in Set.member low spIgnoreHeadings
 
-    analyzeOneSection :: StrictConfig -> SymbolTable -> SectionRole -> RawSection -> SectionAnalysis
-    analyzeOneSection cfg tbl secRole rs@RawSection { rsTitle, rsSegments } =
+    analyzeOneSection :: DocumentFormat -> StrictConfig -> SymbolTable -> SectionRole -> RawSection -> SectionAnalysis
+    analyzeOneSection docFmt cfg tbl secRole rs@RawSection { rsTitle, rsSegments } =
       let lexPol = scLexicon cfg
           secPol = scSections cfg
           thresh = scThresholds cfg
@@ -473,7 +534,7 @@ analyzeSignedDocument
                 }
             | SegmentedSentence { ssBoundary, ssTokens } <- rawSegSents
             , let (toks', qDiags) =
-                    analyzeAndUnwrapSentenceQuotesWith thresh lexPol tbl secRole ssTokens
+                    analyzeAndUnwrapSentenceQuotesFor docFmt thresh lexPol tbl secRole ssTokens
             ]
           quoteDiags    = concatMap usQuoteDiags unwrappedSents
           tokStreams    = map usTokens unwrappedSents
@@ -498,8 +559,8 @@ analyzeSignedDocument
 
           segSteps    = buildSegmentSteps rawBoundLFs
           parsedSents = map segmentStepLF segSteps
-          infoDiags   = concatMap (checkSentenceInformativeness tbl) parsedSents
-          centRes     = analyzeSectionDiscourseWith secPol tbl rsTitle segSteps
+          infoDiags   = concatMap (checkSentenceInformativenessFor docFmt tbl) parsedSents
+          centRes     = analyzeSectionDiscourseFor docFmt secPol tbl rsTitle segSteps
           gridRes     =
             analyzeEntityGridSegmented
               tbl
@@ -532,7 +593,11 @@ analyzeDocumentChecked
   -> Either PipelineError FileReport
 analyzeDocumentChecked pipeCfg symTbl fp docText = do
   signedTbl <- either (Left . PipeEmptySignature) Right (validateSymbolTable fp symTbl)
-  either (Left . PipeMarkdownError) Right (analyzeSignedDocument pipeCfg signedTbl fp docText)
+  case analyzeSignedDocument pipeCfg signedTbl fp docText of
+    Right rep -> Right rep
+    Left docErr -> case docErr of
+      DocMarkdownParseError mdErr -> Left (PipeMarkdownError mdErr)
+      DocLaTeXParseError texErr   -> Left (PipeLaTeXError texErr)
 
 -- | Execute the full STRICT type-checking & static-analysis pipeline on a
 -- Markdown or plain-text document under base repository symbol table \Gamma_0
@@ -565,11 +630,11 @@ analyzeDocument pipeCfg@PipelineConfig { pcStrictConfig } symTbl fp docText =
        Right signedTbl ->
          case analyzeSignedDocument pipeCfg signedTbl fp docText of
            Right rep -> rep
-           Left mdErr ->
+           Left docErr ->
              emptyFailureReport
                fp
                (Map.size (stByExact symTbl))
-               (applyRulePolicy rulePol [mkCommonMarkSyntaxDiag mdErr])
+               (applyRulePolicy rulePol [mkDocumentSyntaxDiag docErr])
 
 dedupDiags :: [Diagnostic] -> [Diagnostic]
 dedupDiags = nubBy (\a b -> diagCode a == diagCode b && diagSpan a == diagSpan b)
@@ -964,23 +1029,24 @@ assignEffectiveRoles secs =
             stack' = if lvl > 0 then HeadingRoleFrame lvl effRole : popped else popped
         in (effRole, rs) : go numH1 stack' rest
 
--- | Head-to-head algorithmic evaluation across a document, surfacing CommonMark
--- syntax errors explicitly via 'Either MarkdownParseError ComparisonSummary'.
+-- | Head-to-head algorithmic evaluation across a Markdown or LaTeX document,
+-- surfacing frontend syntax errors explicitly via 'Either DocumentParseError ComparisonSummary'.
 compareAlgorithmsOnDocChecked
   :: SymbolTable
   -> FilePath
   -> Text
-  -> Either MarkdownParseError ComparisonSummary
+  -> Either DocumentParseError ComparisonSummary
 compareAlgorithmsOnDocChecked symTbl fp docText = do
-  pm <- parseCommonMarkDocument fp docText
-  let rawSections =
+  pd <- parseDocument emptyLatexPolicy fp docText
+  let docFmt = pdFormat pd
+      rawSections =
         [ RawSection
             { rsLevel     = psecLevel ps
             , rsTitle     = psecTitle ps
             , rsTitleSpan = psecTitleSpan ps
             , rsSegments  = psecSegments ps
             }
-        | ps <- pmSections pm
+        | ps <- pdSections pd
         ]
       roledSecs  = assignEffectiveRoles rawSections
       perSection =
@@ -990,7 +1056,8 @@ compareAlgorithmsOnDocChecked symTbl fp docText = do
                     { ssBoundary = ssBoundary rawSeg
                     , ssTokens   =
                         fst
-                          ( analyzeAndUnwrapSentenceQuotesWith
+                          ( analyzeAndUnwrapSentenceQuotesFor
+                              docFmt
                               defaultThresholdConfig
                               emptyLexiconPolicy
                               symTbl
@@ -1080,7 +1147,7 @@ compareAlgorithmsOnDoc
 compareAlgorithmsOnDoc symTbl fp docText =
   case compareAlgorithmsOnDocChecked symTbl fp docText of
     Right summary -> summary
-    Left mdErr ->
+    Left docErr ->
       ComparisonSummary
         { cmpNumSentences           = 0
         , cmpTotalRawCKYTrees       = 0
@@ -1092,7 +1159,7 @@ compareAlgorithmsOnDoc symTbl fp docText =
         , cmpChartCoverage          = 0
         , cmpSRTotalStatesBeam16    = 0
         , cmpSRShiftReduceConflicts = 0
-        , cmpCenteringDiags         = [mkCommonMarkSyntaxDiag mdErr]
+        , cmpCenteringDiags         = [mkDocumentSyntaxDiag docErr]
         , cmpEntityGridDiags        = []
         , cmpAvgEntityGridScore     = 1.0
         , cmpJaccardGiniResult      = emptyStructureResult

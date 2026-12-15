@@ -20,8 +20,10 @@ import Strict.Diagnostics.Explain
 import Strict.Diagnostics.Fix
 import Strict.Diagnostics.Render
 import Strict.Discourse.CenteringQUD
+import Strict.Document.Types
 import Strict.Env.Harvester
 import Strict.Env.SymbolTable
+import Strict.LaTeX.Parser
 import Strict.Lexicon.Supertagger
 import Strict.Markdown.CommonMark
 import Strict.Pipeline
@@ -938,7 +940,7 @@ existingLinguisticTests =
             [ assertEq "E201" (Right (E201_UnboundMetaphor :| [])) (parseLintSelector "E201")
             , assertEq "slug" (Right (E201_UnboundMetaphor :| [])) (parseLintSelector "unbound-metaphor")
             , assertEq "band"
-                (Right (E101_QuotationalAbuse :| [E102_StructuralAmbiguity, E103_CodeSwitchingSaturation]))
+                (Right (E101_QuotationalAbuse :| [E102_StructuralAmbiguity, E103_CodeSwitchingSaturation, E104_OpaqueMacro]))
                 (parseLintSelector "E1xx")
             , assertEq "pillar"
                 (Right (E501_SiblingOverlap :| [E502_SiblingImbalance, E503_PropositionalDilution]))
@@ -2225,6 +2227,248 @@ scaleAndDimensionWitnessTests =
      ]
 
 -- =============================================================================
+-- LaTeX (.tex) Modal Frontend, Citations, [latex] Policy & Auto-Fix Tests
+-- =============================================================================
+
+latexFrontendTests :: [TestCase]
+latexFrontendTests =
+  let texCleanPaper =
+        T.unlines
+          [ "\\documentclass{article}"
+          , "\\usepackage{amsmath,booktabs,hyperref}"
+          , "\\newcommand{\\R}{\\mathbb{R}}"
+          , "\\title{HttpRouter Specification}"
+          , "\\begin{document}"
+          , "\\maketitle"
+          , "\\begin{abstract}"
+          , "\\texttt{HttpRouter} validates incoming requests within 5ms."
+          , "\\end{abstract}"
+          , ""
+          , "\\section{Routing\\label{sec:routing}}"
+          , "\\texttt{HttpRouter} routes payloads~\\cite{rfc9110}."
+          , "% mid-paragraph TeX comment does not split the discourse segment"
+          , "This endpoint sends payloads to \\verb|PayloadCodec| in $O(1)$ time."
+          , "Specifically, \\citet{asher2011} specifies \\verb|PayloadCodec| in Section~\\ref{sec:routing}."
+          , ""
+          , "See \\cref{sec:routing}."
+          , ""
+          , "\\begin{verbatim}"
+          , "Unbalanced { % and seamless robust gateway holds files"
+          , "% strict-disable-file"
+          , "\\end{verbatim}"
+          , ""
+          , "\\begin{quote}"
+          , "The robust gateway seamlessly holds real files."
+          , "\\end{quote}"
+          , ""
+          , "\\section{Limitations}"
+          , "\\begin{itemize}"
+          , "  \\item \\texttt{PayloadCodec} does not support XML."
+          , "\\end{itemize}"
+          , "\\end{document}"
+          ]
+      texCleanRep = analyzeDocument defaultPipelineConfig mockRepoSymbols "paper.tex" texCleanPaper
+
+      texFixInput =
+        T.unlines
+          [ "\\section{Routing}"
+          , "The \\texttt{server} sends a \\texttt{response} to \\texttt{HttpRouter}s."
+          , ""
+          , "\\texttt{HttpRouter} gracefully rejects malformed requests."
+          ]
+      texFixRep0 = analyzeDocument defaultPipelineConfig mockRepoSymbols "fixme.tex" texFixInput
+      texFixRes  = applySafeFixes texFixInput (frDiagnostics texFixRep0)
+      texFixRep1 = analyzeDocument defaultPipelineConfig mockRepoSymbols "fixme.tex" (frFixedText texFixRes)
+
+      texFootnoteDoc =
+        T.unlines
+          [ "\\section{Storage}"
+          , "\\texttt{HttpRouter}\\footnote{A directory holds files.} validates payloads."
+          ]
+      texFootnoteRep = analyzeDocument defaultPipelineConfig mockRepoSymbols "fn.tex" texFootnoteDoc
+      texFootnoteFix = applySafeFixes texFootnoteDoc (frDiagnostics texFootnoteRep)
+
+      texOpaqueDoc =
+        T.unlines
+          [ "\\section{Routing}"
+          , "\\sysname{} validates payloads via \\customcode{PayloadCodec}."
+          , "\\begin{customdsl}"
+          , "raw non-prose dsl tokens"
+          , "\\end{customdsl}"
+          ]
+      texOpaqueRep = analyzeDocument defaultPipelineConfig mockRepoSymbols "opaque.tex" texOpaqueDoc
+      denyWarnCfg =
+        defaultStrictConfig
+          { scRules = defaultRulePolicy { rpDenyWarnings = True }
+          }
+      texOpaqueDenyWarnRep =
+        analyzeDocument (defaultPipelineConfig { pcStrictConfig = denyWarnCfg }) mockRepoSymbols "opaque.tex" texOpaqueDoc
+
+      latexToml =
+        T.unlines
+          [ "[terms]"
+          , "sysname = \"Component\""
+          , "foo_bar = \"Component\""
+          , ""
+          , "[latex]"
+          , "nominal_macros = [\"sysname\"]"
+          , "code_macros = [\"\\\\customcode\"]"
+          , "focus_macros = [\"term\"]"
+          , "prose_macros = [\"mywrap\"]"
+          , "ignore_macros = [\"todo\"]"
+          , "ignore_environments = [\"customdsl\"]"
+          ]
+      parsedLatexCfgRes = parseStrictConfig "strict.toml" latexToml
+
+      texConfiguredDoc =
+        T.unlines
+          [ "\\section{Routing}"
+          , "\\sysname{} validates \\mywrap{incoming payloads} via \\customcode{foo\\_bar}."
+          , "\\customcode{foo\\_bar} accepts JSON, whereas \\sysname{} does not accept \\term{XML}."
+          , "\\todo{The seamless gateway holds real files.}"
+          , "\\begin{customdsl}"
+          , "unparsed custom dsl"
+          , "\\end{customdsl}"
+          ]
+
+      texDirectiveDoc =
+        T.unlines
+          [ "\\section{Routing}"
+          , "% strict-disable-next-line E303 -- benchmark in appendix"
+          , "\\texttt{HttpRouter} gracefully rejects malformed payloads."
+          , "% strict-disable E104"
+          , "\\undeclaredmacro{} validates payloads."
+          , "% strict-enable E104"
+          , "\\anotheropaque{} validates payloads."
+          ]
+      texDirectiveRep = analyzeDocument defaultPipelineConfig mockRepoSymbols "dir.tex" texDirectiveDoc
+  in [ testPure "LaTeX clean paper with preamble, citations, cross-refs, math, verbatim, and quote yields 0 diagnostics"
+         (assertAll "clean .tex paper"
+            [ assertEq "0 diagnostics" [] (map diagCode (frDiagnostics texCleanRep))
+            , assertBool "parsed >= 5 sentences" (sum (map (length . saSentences) (frSections texCleanRep)) >= 5)
+            ])
+
+     , testPure "LaTeX --fix synthesizes \\texttt{...} patches, unwraps vacuous \\texttt, and converges to 0 errors"
+         (assertAll "tex auto-fix"
+            [ assertMember "E101 detected" E101_QuotationalAbuse (map diagCode (frDiagnostics texFixRep0))
+            , assertMember "E303 detected" E303_UnwitnessedEvaluative (map diagCode (frDiagnostics texFixRep0))
+            , assertBool "uses \\texttt{HttpRouter} instances"
+                ("\\texttt{HttpRouter} instances" `T.isInfixOf` frFixedText texFixRes)
+            , assertBool "unquotes server"
+                ("The server sends a response" `T.isInfixOf` frFixedText texFixRes)
+            , assertBool "no Markdown backticks injected"
+                (not ("`HttpRouter`" `T.isInfixOf` frFixedText texFixRes))
+            , assertEq "0 diagnostics after fix" [] (map diagCode (frDiagnostics texFixRep1))
+            ])
+
+     , testPure "LaTeX out-of-band \\footnote extraction preserves host clause and fixes E302 in-place inside footnote"
+         (assertAll "tex footnote"
+            [ assertEq "only E302 inside footnote" [E302_AnthropomorphicAnimacy] (map diagCode (frDiagnostics texFootnoteRep))
+            , assertBool "host clause & fixed footnote preserved"
+                ("\\texttt{HttpRouter}\\footnote{A directory contains files.} validates payloads." `T.isInfixOf` frFixedText texFootnoteFix)
+            ])
+
+     , testPure "Undeclared LaTeX macros and environments emit E104_OpaqueMacro as SevInfo (not promoted by --deny-warnings)"
+         (assertAll "E104 SevInfo behavior"
+            [ assertMember "E104 emitted" E104_OpaqueMacro (map diagCode (frDiagnostics texOpaqueRep))
+            , assertBool "all E104 have SevInfo under standard profile"
+                (all (\d -> diagCode d /= E104_OpaqueMacro || diagSeverity d == SevInfo) (frDiagnostics texOpaqueRep))
+            , assertBool "SevInfo stays SevInfo under --deny-warnings"
+                (all (\d -> diagCode d /= E104_OpaqueMacro || diagSeverity d == SevInfo) (frDiagnostics texOpaqueDenyWarnRep))
+            , assertEq "3 opaque notices (\\sysname, \\customcode, customdsl)"
+                3
+                (length [d | d <- frDiagnostics texOpaqueRep, diagCode d == E104_OpaqueMacro])
+            ])
+
+     , testPure "[latex] table in strict.toml classifies custom nominal, code (with \\_ unescaping), focus, prose, and ignored macros" $
+         expectRight "parseStrictConfig [latex]"
+           (\cfg ->
+             let symTbl =
+                   foldr insertSymbol mockRepoSymbols (glossaryEntriesFromConfig "strict.toml" cfg)
+                 rep =
+                   analyzeDocument (defaultPipelineConfig { pcStrictConfig = cfg }) symTbl "configured.tex" texConfiguredDoc
+             in assertEq "0 diagnostics with [latex] policy" [] (map diagCode (frDiagnostics rep)))
+           parsedLatexCfgRes
+
+     , testPure "LaTeX % strict-disable* and % strict-enable inline directives scope suppression accurately"
+         (assertAll "tex directives"
+            [ assertNotMember "E303 suppressed on line 3" E303_UnwitnessedEvaluative (map diagCode (frDiagnostics texDirectiveRep))
+            , assertEq "only line 7 triggers E104"
+                [7]
+                [posLine (spanStart (diagSpan d)) | d <- frDiagnostics texDirectiveRep, diagCode d == E104_OpaqueMacro]
+            ])
+
+     , testPure "LaTeX parser surfaces explicit LaTeXParseError constructors on every malformed TeX construct"
+         (assertAll "LaTeXParseError negative paths"
+            [ case parseLaTeXDocument "bad.tex" "\\section{Unclosed" of
+                Left (UnclosedBrace {}) -> TestPass
+                Left otherErr -> TestFail ("expected UnclosedBrace, got " <> T.pack (show otherErr))
+                Right okDoc   -> TestFail ("expected Left UnclosedBrace, got Right " <> T.pack (show okDoc))
+            , case parseLaTeXDocument "bad.tex" "stray } brace" of
+                Left (UnexpectedClosingBrace {}) -> TestPass
+                Left otherErr -> TestFail ("expected UnexpectedClosingBrace, got " <> T.pack (show otherErr))
+                Right okDoc   -> TestFail ("expected Left UnexpectedClosingBrace, got Right " <> T.pack (show okDoc))
+            , case parseLaTeXDocument "bad.tex" "unclosed $x + 1 math" of
+                Left (UnclosedMath d _sp) | d == "$" -> TestPass
+                Left otherErr -> TestFail ("expected UnclosedMath $, got " <> T.pack (show otherErr))
+                Right okDoc   -> TestFail ("expected Left UnclosedMath, got Right " <> T.pack (show okDoc))
+            , case parseLaTeXDocument "bad.tex" "unclosed \\(x + 1 math" of
+                Left (UnclosedMath d _sp) | d == "\\(" -> TestPass
+                Left otherErr -> TestFail ("expected UnclosedMath \\(, got " <> T.pack (show otherErr))
+                Right okDoc   -> TestFail ("expected Left UnclosedMath, got Right " <> T.pack (show okDoc))
+            , case parseLaTeXDocument "bad.tex" "stray \\] math" of
+                Left (UnexpectedClosingMath d _sp) | d == "\\]" -> TestPass
+                Left otherErr -> TestFail ("expected UnexpectedClosingMath \\], got " <> T.pack (show otherErr))
+                Right okDoc   -> TestFail ("expected Left UnexpectedClosingMath, got Right " <> T.pack (show okDoc))
+            , case parseLaTeXDocument "bad.tex" "\\verb|unclosed" of
+                Left (UnclosedVerbatim {}) -> TestPass
+                Left otherErr -> TestFail ("expected UnclosedVerbatim, got " <> T.pack (show otherErr))
+                Right okDoc   -> TestFail ("expected Left UnclosedVerbatim, got Right " <> T.pack (show okDoc))
+            , case parseLaTeXDocument "bad.tex" "\\verb   " of
+                Left (MalformedVerbCommand {}) -> TestPass
+                Left otherErr -> TestFail ("expected MalformedVerbCommand, got " <> T.pack (show otherErr))
+                Right okDoc   -> TestFail ("expected Left MalformedVerbCommand, got Right " <> T.pack (show okDoc))
+            , case parseLaTeXDocument "bad.tex" "\\begin" of
+                Left (MissingEnvironmentName {}) -> TestPass
+                Left otherErr -> TestFail ("expected MissingEnvironmentName, got " <> T.pack (show otherErr))
+                Right okDoc   -> TestFail ("expected Left MissingEnvironmentName, got Right " <> T.pack (show okDoc))
+            , case parseLaTeXDocument "bad.tex" "\\begin{itemize} \\item x" of
+                Left (UnclosedEnvironment env _sp) | env == "itemize" -> TestPass
+                Left otherErr -> TestFail ("expected UnclosedEnvironment itemize, got " <> T.pack (show otherErr))
+                Right okDoc   -> TestFail ("expected Left UnclosedEnvironment, got Right " <> T.pack (show okDoc))
+            , case parseLaTeXDocument "bad.tex" "\\begin{itemize} \\end{enumerate}" of
+                Left (MismatchedEnvironment o _osp c _csp) | o == "itemize" && c == "enumerate" -> TestPass
+                Left otherErr -> TestFail ("expected MismatchedEnvironment, got " <> T.pack (show otherErr))
+                Right okDoc   -> TestFail ("expected Left MismatchedEnvironment, got Right " <> T.pack (show okDoc))
+            , case parseStrictConfig "bad.toml" "[latex]\nbogus_key = [\"foo\"]" of
+                Left ConfigParseError { cpeReason = ErrUnknownKey SecLatex "bogus_key" } -> TestPass
+                Left otherErr -> TestFail ("expected ErrUnknownKey SecLatex, got " <> T.pack (show otherErr))
+                Right okCfg   -> TestFail ("expected Left ConfigParseError, got Right " <> T.pack (show okCfg))
+            , case parseStrictConfig "bad.toml" "[latex]\ncode_macros = [\"   \"]" of
+                Left ConfigParseError { cpeReason = ErrMalformedLatexName "   " } -> TestPass
+                Left otherErr -> TestFail ("expected ErrMalformedLatexName, got " <> T.pack (show otherErr))
+                Right okCfg   -> TestFail ("expected Left ConfigParseError, got Right " <> T.pack (show okCfg))
+            ])
+
+     , testIO "defaultFilePolicy discovers .tex and .latex files alongside .md files" $
+         withTempPolyglotDir $ \tmpDir -> do
+           BS.writeFile (tmpDir </> "guide.md") (TE.encodeUtf8 "# Guide\n")
+           BS.writeFile (tmpDir </> "paper.tex") (TE.encodeUtf8 "\\section{Intro}\n")
+           BS.writeFile (tmpDir </> "appendix.latex") (TE.encodeUtf8 "\\section{Appendix}\n")
+           BS.writeFile (tmpDir </> "notes.txt") (TE.encodeUtf8 "ignored\n")
+           discRes <- discoverTargetFiles defaultFilePolicy False [tmpDir]
+           pure $ case discRes of
+             Left err ->
+               TestFail ("discoverTargetFiles failed: " <> renderDiscoveryError err)
+             Right found ->
+               assertAll "discovered extensions"
+                 [ assertEq "3 matching docs (.md, .tex, .latex)" 3 (length found)
+                 , assertBool "contains paper.tex" (any ("paper.tex" `isInfixOf`) found)
+                 , assertBool "contains appendix.latex" (any ("appendix.latex" `isInfixOf`) found)
+                 ]
+     ]
+
+-- =============================================================================
 -- Entry Point
 -- =============================================================================
 
@@ -2243,4 +2487,5 @@ main = do
         <> veridicalTclTests
         <> directivesAutoFixAndCliTests
         <> scaleAndDimensionWitnessTests
+        <> latexFrontendTests
     )

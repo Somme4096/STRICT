@@ -27,6 +27,10 @@ module Strict.Config
   , setRuleLevel
   , LexiconPolicy (..)
   , emptyLexiconPolicy
+  , LatexMacroRole (..)
+  , LatexPolicy (..)
+  , emptyLatexPolicy
+  , normalizeLatexName
   , FilePolicy (..)
   , defaultFilePolicy
   , HarvestPolicy (..)
@@ -86,6 +90,7 @@ import Text.Read (readMaybe)
 -- | Enforcement level for a lint rule.
 data LintLevel
   = LevelAllow  -- ^ Suppress rule unless overridden by a higher-precedence policy
+  | LevelInfo   -- ^ Report as informational notice (exit 0 even with --deny-warnings)
   | LevelWarn   -- ^ Report as warning (exit 0 unless --deny-warnings)
   | LevelDeny   -- ^ Report as error (exit 1)
   | LevelForbid -- ^ Report as error and CANNOT be suppressed inline or weakened
@@ -94,6 +99,7 @@ data LintLevel
 renderLintLevel :: LintLevel -> Text
 renderLintLevel = \case
   LevelAllow  -> "allow"
+  LevelInfo   -> "info"
   LevelWarn   -> "warn"
   LevelDeny   -> "deny"
   LevelForbid -> "forbid"
@@ -106,12 +112,14 @@ newtype LintLevelParseError = UnknownLintLevel Text
 renderLintLevelParseError :: LintLevelParseError -> Text
 renderLintLevelParseError = \case
   UnknownLintLevel raw ->
-    "Unknown lint level: \"" <> raw <> "\" (expected allow|warn|deny|forbid)"
+    "Unknown lint level: \"" <> raw <> "\" (expected allow|info|warn|deny|forbid)"
 
 lintLevelMap :: Map Text LintLevel
 lintLevelMap = Map.fromList
   [ ("allow", LevelAllow)
   , ("off", LevelAllow)
+  , ("info", LevelInfo)
+  , ("notice", LevelInfo)
   , ("warn", LevelWarn)
   , ("deny", LevelDeny)
   , ("error", LevelDeny)
@@ -204,6 +212,7 @@ setRuleLevel =
   Map.insertWith $ \new old -> case old of
     LevelForbid -> LevelForbid
     LevelAllow  -> new
+    LevelInfo   -> new
     LevelWarn   -> new
     LevelDeny   -> new
 
@@ -219,6 +228,7 @@ effectiveLintLevel RulePolicy { rpProfile, rpSelect, rpLevels, rpDenyWarnings } 
           | rpDenyWarnings -> LevelDeny
           | otherwise      -> LevelWarn
         LevelAllow  -> LevelAllow
+        LevelInfo   -> LevelInfo
         LevelDeny   -> LevelDeny
         LevelForbid -> LevelForbid
   in case mExplicit of
@@ -237,22 +247,22 @@ effectiveLintLevel RulePolicy { rpProfile, rpSelect, rpLevels, rpDenyWarnings } 
                    (ProfileRelaxed,  StabilityHeuristic, SevInfo)    -> LevelAllow
                    (ProfileRelaxed,  StabilityCore,      SevError)   -> LevelDeny
                    (ProfileRelaxed,  StabilityCore,      SevWarning) -> LevelWarn
-                   (ProfileRelaxed,  StabilityCore,      SevInfo)    -> LevelWarn
+                   (ProfileRelaxed,  StabilityCore,      SevInfo)    -> LevelInfo
                    (ProfileRelaxed,  StabilityStandard,  SevError)   -> LevelDeny
                    (ProfileRelaxed,  StabilityStandard,  SevWarning) -> LevelWarn
-                   (ProfileRelaxed,  StabilityStandard,  SevInfo)    -> LevelWarn
+                   (ProfileRelaxed,  StabilityStandard,  SevInfo)    -> LevelInfo
                    (ProfileStandard, StabilityCore,      SevError)   -> LevelDeny
                    (ProfileStandard, StabilityCore,      SevWarning) -> LevelWarn
-                   (ProfileStandard, StabilityCore,      SevInfo)    -> LevelWarn
+                   (ProfileStandard, StabilityCore,      SevInfo)    -> LevelInfo
                    (ProfileStandard, StabilityStandard,  SevError)   -> LevelDeny
                    (ProfileStandard, StabilityStandard,  SevWarning) -> LevelWarn
-                   (ProfileStandard, StabilityStandard,  SevInfo)    -> LevelWarn
+                   (ProfileStandard, StabilityStandard,  SevInfo)    -> LevelInfo
                    (ProfileStandard, StabilityHeuristic, SevError)   -> LevelDeny
                    (ProfileStandard, StabilityHeuristic, SevWarning) -> LevelWarn
-                   (ProfileStandard, StabilityHeuristic, SevInfo)    -> LevelWarn
+                   (ProfileStandard, StabilityHeuristic, SevInfo)    -> LevelInfo
                    (ProfileStrict,   StabilityStandard,  SevError)   -> LevelDeny
                    (ProfileStrict,   StabilityStandard,  SevWarning) -> LevelDeny
-                   (ProfileStrict,   StabilityStandard,  SevInfo)    -> LevelDeny
+                   (ProfileStrict,   StabilityStandard,  SevInfo)    -> LevelWarn
                    (ProfileStrict,   StabilityCore,      SevError)   -> LevelDeny
                    (ProfileStrict,   StabilityCore,      SevWarning) -> LevelWarn
                    (ProfileStrict,   StabilityCore,      SevInfo)    -> LevelWarn
@@ -265,6 +275,7 @@ effectiveLintLevel RulePolicy { rpProfile, rpSelect, rpLevels, rpDenyWarnings } 
 effectiveRuleAction :: RulePolicy -> LintCode -> RuleAction
 effectiveRuleAction rp code = case effectiveLintLevel rp code of
   LevelAllow  -> SuppressRule
+  LevelInfo   -> EmitWithSeverity SevInfo
   LevelWarn   -> EmitWithSeverity SevWarning
   LevelDeny   -> EmitWithSeverity SevError
   LevelForbid -> EmitWithSeverity SevError
@@ -314,7 +325,47 @@ emptyLexiconPolicy = LexiconPolicy
   , lpDenyAnthropomorphicVerbs = Set.empty
   }
 
--- | Path glob allowlist and denylist for Markdown discovery.
+-- | Semantic role assigned to a custom LaTeX macro declared under `[latex]`.
+data LatexMacroRole
+  = MacroCode              -- ^ Inline code wrapper (`\code{HttpRouter}`)
+  | MacroFocus             -- ^ Roothian focus wrapper (`\term{router}`)
+  | MacroProse             -- ^ Transparent prose wrapper (`\enquote{...}`)
+  | MacroNominal           -- ^ Declared nominal macro atom (`\sysname`)
+  | MacroParentheticalCite -- ^ Parenthetical citation macro (`\mycite{key}`)
+  | MacroTextualCite       -- ^ Textual author citation macro (`\mycitet{key}`)
+  | MacroCrossRef          -- ^ Cross-reference macro (`\myref{sec:arch}`)
+  | MacroIgnore            -- ^ Elided command and arguments (`\todo{...}`)
+  deriving stock (Eq, Ord, Enum, Bounded, Show)
+
+-- | Custom LaTeX macro and environment classifications parsed from `[latex]` in `strict.toml`.
+data LatexPolicy = LatexPolicy
+  { lxpMacros             :: !(Map Text LatexMacroRole)
+  , lxpProseEnvironments  :: !(Set Text)
+  , lxpIgnoreEnvironments :: !(Set Text)
+  }
+  deriving stock (Eq, Show)
+
+emptyLatexPolicy :: LatexPolicy
+emptyLatexPolicy = LatexPolicy
+  { lxpMacros             = Map.empty
+  , lxpProseEnvironments  = Set.empty
+  , lxpIgnoreEnvironments = Set.empty
+  }
+
+-- | Normalize a user-supplied LaTeX macro or environment name by trimming
+-- whitespace and stripping at most one leading backslash while rejecting empty
+-- or whitespace-containing names.
+normalizeLatexName :: Text -> Either ConfigErrorReason Text
+normalizeLatexName raw =
+  let trimmed = T.strip raw
+      stripped = case T.stripPrefix "\\" trimmed of
+        Just rest -> rest
+        Nothing   -> trimmed
+  in if T.null stripped || T.any isSpace stripped
+       then Left (ErrMalformedLatexName raw)
+       else Right stripped
+
+-- | Path glob allowlist and denylist for Markdown and LaTeX discovery.
 -- Denylist ('fpExclude') always takes precedence over allowlist ('fpInclude').
 data FilePolicy = FilePolicy
   { fpInclude :: ![Text]
@@ -324,7 +375,7 @@ data FilePolicy = FilePolicy
 
 defaultFilePolicy :: FilePolicy
 defaultFilePolicy = FilePolicy
-  { fpInclude = ["**/*.md", "**/*.markdown"]
+  { fpInclude = ["**/*.md", "**/*.markdown", "**/*.tex", "**/*.latex"]
   , fpExclude =
       [ ".git/**"
       , "node_modules/**"
@@ -392,6 +443,7 @@ data StrictConfig = StrictConfig
   { scTerms      :: ![(Text, OntoSort)]
   , scRules      :: !RulePolicy
   , scLexicon    :: !LexiconPolicy
+  , scLatex      :: !LatexPolicy
   , scFiles      :: !FilePolicy
   , scHarvest    :: !HarvestPolicy
   , scSections   :: !SectionPolicy
@@ -405,6 +457,7 @@ defaultStrictConfig = StrictConfig
   { scTerms      = []
   , scRules      = defaultRulePolicy
   , scLexicon    = emptyLexiconPolicy
+  , scLatex      = emptyLatexPolicy
   , scFiles      = defaultFilePolicy
   , scHarvest    = defaultHarvestPolicy
   , scSections   = emptySectionPolicy
@@ -417,6 +470,7 @@ data TomlSection
   = SecTerms
   | SecRules
   | SecLexicon
+  | SecLatex
   | SecFiles
   | SecHarvest
   | SecSections
@@ -429,6 +483,7 @@ renderTomlSection = \case
   SecTerms      -> "terms"
   SecRules      -> "rules"
   SecLexicon    -> "lexicon"
+  SecLatex      -> "latex"
   SecFiles      -> "files"
   SecHarvest    -> "harvest"
   SecSections   -> "sections"
@@ -457,6 +512,7 @@ data ConfigErrorReason
   | ErrExpectedString !Text
   | ErrExpectedArray !Text
   | ErrMalformedIdiom !Text
+  | ErrMalformedLatexName !Text
   | ErrLintSelector !LintSelectorError
   | ErrLintLevel !LintLevelParseError
   | ErrRuleProfile !RuleProfileParseError
@@ -507,6 +563,8 @@ renderConfigParseError ConfigParseError { cpeFile, cpeLine, cpeReason } =
         "Expected array [...], got: " <> raw
       ErrMalformedIdiom txt ->
         "allow_idioms entries must be \"<modifier> <head>\", got: \"" <> txt <> "\""
+      ErrMalformedLatexName txt ->
+        "[latex] macro and environment names must be non-empty single tokens, got: \"" <> txt <> "\""
       ErrLintSelector selErr ->
         renderLintSelectorError selErr
       ErrLintLevel lvlErr ->
@@ -588,6 +646,7 @@ data RuleConfigKey
   | RKDenyWarnings
   | RKSelect
   | RKAllow
+  | RKInfo
   | RKWarn
   | RKDeny
   | RKForbid
@@ -599,6 +658,7 @@ ruleConfigKeyMap = Map.fromList
   , ("deny_warnings", RKDenyWarnings)
   , ("select",        RKSelect)
   , ("allow",         RKAllow)
+  , ("info",          RKInfo)
   , ("warn",          RKWarn)
   , ("deny",          RKDeny)
   , ("forbid",        RKForbid)
@@ -743,6 +803,7 @@ parseStrictConfig fp content = do
         Right (cfg { scTerms = scTerms cfg <> [(key, srt)] })
       SecRules      -> applyRuleKV ln key val cfg
       SecLexicon    -> applyLexiconKV ln key val cfg
+      SecLatex      -> applyLatexKV ln key val cfg
       SecFiles      -> applyFilesKV ln key val cfg
       SecHarvest    -> applyHarvestKV ln key val cfg
       SecSections   -> applySectionsKV ln key val cfg
@@ -771,6 +832,7 @@ parseStrictConfig fp content = do
                codeLists <- mapM (either (Left . mkErr ln . ErrLintSelector) (Right . NE.toList) . parseLintSelector) xs
                Right (cfg { scRules = rp { rpSelect = SelectOnly (Set.fromList (concat codeLists)) } })
              RKAllow  -> applyGroupLevel LevelAllow
+             RKInfo   -> applyGroupLevel LevelInfo
              RKWarn   -> applyGroupLevel LevelWarn
              RKDeny   -> applyGroupLevel LevelDeny
              RKForbid -> applyGroupLevel LevelForbid
@@ -821,6 +883,34 @@ parseStrictConfig fp content = do
             (h : trailing)
               | null trailing -> Right (m, h)
               | otherwise     -> Left (mkErr ln (ErrMalformedIdiom txt))
+
+    applyLatexKV :: Int -> Text -> Text -> StrictConfig -> Either ConfigParseError StrictConfig
+    applyLatexKV ln key val cfg =
+      let lxp = scLatex cfg
+          addRole :: LatexMacroRole -> Either ConfigParseError StrictConfig
+          addRole role = do
+            rawNames <- parseStringArray ln val
+            names <- mapM (liftReason ln . normalizeLatexName) rawNames
+            let inserted = foldr (`Map.insert` role) (lxpMacros lxp) names
+            Right (cfg { scLatex = lxp { lxpMacros = inserted } })
+      in case T.toCaseFold key of
+           "code_macros" -> addRole MacroCode
+           "focus_macros" -> addRole MacroFocus
+           "prose_macros" -> addRole MacroProse
+           "nominal_macros" -> addRole MacroNominal
+           "cite_macros" -> addRole MacroParentheticalCite
+           "citet_macros" -> addRole MacroTextualCite
+           "ref_macros" -> addRole MacroCrossRef
+           "ignore_macros" -> addRole MacroIgnore
+           "prose_environments" -> do
+             rawEnvs <- parseStringArray ln val
+             envs <- mapM (liftReason ln . normalizeLatexName) rawEnvs
+             Right (cfg { scLatex = lxp { lxpProseEnvironments = lxpProseEnvironments lxp <> Set.fromList envs } })
+           "ignore_environments" -> do
+             rawEnvs <- parseStringArray ln val
+             envs <- mapM (liftReason ln . normalizeLatexName) rawEnvs
+             Right (cfg { scLatex = lxp { lxpIgnoreEnvironments = lxpIgnoreEnvironments lxp <> Set.fromList envs } })
+           otherKey -> Left (mkErr ln (ErrUnknownKey SecLatex otherKey))
 
     applyFilesKV :: Int -> Text -> Text -> StrictConfig -> Either ConfigParseError StrictConfig
     applyFilesKV ln key val cfg =
@@ -1234,8 +1324,15 @@ scaffoldStrictToml symbols =
           , "# allow_idioms = [\"lazy evaluation\", \"smart pointer\"]"
           , "# allow_code_atoms = []"
           , ""
+          , "[latex]"
+          , "# code_macros = [\"code\", \"ident\"]"
+          , "# focus_macros = [\"term\"]"
+          , "# prose_macros = [\"enquote\"]"
+          , "# nominal_macros = [\"sysname\"]"
+          , "# ignore_macros = [\"todo\"]"
+          , ""
           , "[files]"
-          , "include = [\"**/*.md\", \"**/*.markdown\"]"
+          , "include = [\"**/*.md\", \"**/*.markdown\", \"**/*.tex\", \"**/*.latex\"]"
           , "exclude = [\".git/**\", \"node_modules/**\", \"dist-newstyle/**\", \"target/**\", \"CHANGELOG.md\"]"
           , ""
           , "[harvest]"

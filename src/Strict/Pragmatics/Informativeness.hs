@@ -11,6 +11,7 @@ module Strict.Pragmatics.Informativeness
   , ConditionalVerdict (..)
   , PleonasmVerdict (..)
   , checkSentenceInformativeness
+  , checkSentenceInformativenessFor
   ) where
 
 import Data.List.NonEmpty (NonEmpty (..))
@@ -18,6 +19,7 @@ import qualified Data.List.NonEmpty as NE
 import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
+import Strict.Document.Types (DocumentFormat (..), formatInlineCode)
 import Strict.Env.SymbolTable
 import Strict.Semantics.LogicalForm
 import Strict.Semantics.Sort
@@ -44,16 +46,20 @@ data PleonasmVerdict
 -- | Evaluate a parsed sentence LF for presuppositional vacuity and analytic
 -- tautologies against repository signature \Gamma.
 checkSentenceInformativeness :: SymbolTable -> SentenceLF -> [Diagnostic]
-checkSentenceInformativeness symTbl = \case
+checkSentenceInformativeness = checkSentenceInformativenessFor FormatMarkdown
+
+-- | Format-aware variant of 'checkSentenceInformativeness'.
+checkSentenceInformativenessFor :: DocumentFormat -> SymbolTable -> SentenceLF -> [Diagnostic]
+checkSentenceInformativenessFor docFmt symTbl = \case
   SentDuplexCond DuplexCond { dcPremise, dcConsequent, dcSpan } ->
-    checkVacuousConditional symTbl dcPremise dcConsequent dcSpan
+    checkVacuousConditional docFmt symTbl dcPremise dcConsequent dcSpan
     <> checkClausePleonasm dcPremise
     <> checkClausePleonasm dcConsequent
   SentSimplex c ->
     checkClausePleonasm c
   SentCoord CoordSentence { csLeft, csRight } ->
-    checkSentenceInformativeness symTbl csLeft
-    <> checkSentenceInformativeness symTbl csRight
+    checkSentenceInformativenessFor docFmt symTbl csLeft
+    <> checkSentenceInformativenessFor docFmt symTbl csRight
 
 classifyConditional :: SymbolTable -> ClauseLF -> ClauseLF -> ConditionalVerdict
 classifyConditional symTbl prem consq
@@ -127,19 +133,19 @@ stripLeadingCondSubordinator raw =
 -- Asserting `If PrecondViolation(x), GenericFault_\top` contributes zero
 -- Stalnakerian context-set narrowing unless `Consequent` refines Fault_\top to
 -- a concrete error symbol \in \Gamma, status code, or recovery transition.
-checkVacuousConditional :: SymbolTable -> ClauseLF -> ClauseLF -> Span -> [Diagnostic]
-checkVacuousConditional symTbl prem consq fullSp =
+checkVacuousConditional :: DocumentFormat -> SymbolTable -> ClauseLF -> ClauseLF -> Span -> [Diagnostic]
+checkVacuousConditional docFmt symTbl prem consq fullSp =
   case classifyConditional symTbl prem consq of
     CondInformative -> []
     CondVacuous patchTarget ->
       let premBody = stripLeadingCondSubordinator (clfRawText prem)
           (concreteFix, fixApp) = case patchTarget of
             GroundedFaultPatch (sid :| _otherSids) ->
-              ( "If " <> premBody <> ", returns `" <> unSymbolId sid <> "`"
+              ( "If " <> premBody <> ", returns " <> formatInlineCode docFmt (unSymbolId sid)
               , PatchSafe
               )
             PlaceholderFaultPatch ->
-              ( "If " <> premBody <> ", returns `<SpecificErrorCode>`"
+              ( "If " <> premBody <> ", returns " <> formatInlineCode docFmt "<SpecificErrorCode>"
               , PatchPlaceholder
               )
       in [ Diagnostic

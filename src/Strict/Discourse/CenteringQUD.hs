@@ -19,6 +19,7 @@ module Strict.Discourse.CenteringQUD
   , DiscourseResult (..)
   , analyzeSectionDiscourse
   , analyzeSectionDiscourseWith
+  , analyzeSectionDiscourseFor
   ) where
 
 import Data.Char (toLower, toUpper)
@@ -33,6 +34,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import Strict.Config (SectionPolicy (..), emptySectionPolicy)
+import Strict.Document.Types (DocumentFormat (..), formatInlineCode)
 import Strict.Env.SymbolTable
 import Strict.Semantics.LogicalForm
 import Strict.Semantics.Sort
@@ -196,7 +198,16 @@ analyzeSectionDiscourseWith
   -> Text
   -> [SegmentStep]
   -> DiscourseResult
-analyzeSectionDiscourseWith secPol symTbl heading segSteps =
+analyzeSectionDiscourseWith = analyzeSectionDiscourseFor FormatMarkdown
+
+analyzeSectionDiscourseFor
+  :: DocumentFormat
+  -> SectionPolicy
+  -> SymbolTable
+  -> Text
+  -> [SegmentStep]
+  -> DiscourseResult
+analyzeSectionDiscourseFor docFmt secPol symTbl heading segSteps =
   let secEnv = SectionEnv
         { seNegLicense = headingNegationLicense secPol heading
         }
@@ -370,7 +381,7 @@ analyzeSectionDiscourseWith secPol symTbl heading segSteps =
                         { patchSummary =
                             "Or reference grounded symbol `" <> unSymbolId (symId e) <> "`"
                         , patchTargetSpan = entSpan
-                        , patchReplacement = "`" <> unSymbolId (symId e) <> "`"
+                        , patchReplacement = formatInlineCode docFmt (unSymbolId (symId e))
                         , patchApplicability = PatchSafe
                         }
                     | e <- take 1 codeCands
@@ -443,7 +454,7 @@ analyzeSectionDiscourseWith secPol symTbl heading segSteps =
                               [ EditPatch
                                   { patchSummary = "Normalize reference to `" <> unSymbolId sid <> "`"
                                   , patchTargetSpan = entSpan
-                                  , patchReplacement = "`" <> unSymbolId sid <> "`"
+                                  , patchReplacement = formatInlineCode docFmt (unSymbolId sid)
                                   , patchApplicability = PatchSafe
                                   }
                               ]

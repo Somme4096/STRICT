@@ -34,7 +34,7 @@ pillarBandInfo = \case
   PillarRelational  -> ("E4xx", "Clause Pragmatics & Local Discourse Coherence")
   PillarStructure   -> ("E5xx", "Document-Tree Macro-Structure & Metrics")
 
--- | Render a formatted table of all 22 STRICT diagnostic rules ordered by
+-- | Render a formatted table of all STRICT diagnostic rules ordered by
 -- architectural immutability band (`E0xx`..`E5xx`) and active enforcement level.
 renderRulesTable :: RulePolicy -> Text
 renderRulesTable rp =
@@ -142,6 +142,15 @@ ruleDetails = \case
           "`HttpRouter` reads `MAX_CONNS` from `router.toml` via `--strict` into `RingBuffer` before calling `PayloadCodec`."
       , rdPassingExample =
           "Move dense configuration sequences into a fenced TOML/code block or table."
+      }
+  E104_OpaqueMacro ->
+    RuleDoc
+      { rdRationale =
+          "Enforces closed-world LaTeX macro interpretation (T-MacroClosed): user macros and custom environments absent from built-in LaTeX primitives and undeclared under `[latex]` in `strict.toml` lack compositional semantics. STRICT treats an undeclared macro as an opaque nominal atom for CCG parsing and emits an info notice prompting explicit `[latex]` classification."
+      , rdFailingExample =
+          "\\sysname{} validates payloads.   # when `sysname` is absent from `[latex]` in strict.toml"
+      , rdPassingExample =
+          "[latex] nominal_macros = [\"sysname\"]   # or code_macros, focus_macros, prose_macros, ignore_macros"
       }
   E201_UnboundMetaphor ->
     RuleDoc

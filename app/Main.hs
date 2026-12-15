@@ -357,7 +357,7 @@ runFileCheck cli (firstFile :| restFiles) t0 = do
               case roFormat (cliRender cli) of
                 FmtJson    -> TIO.putStr (renderReportsJson toolVersionText [])
                 FmtSarif   -> TIO.putStr (renderReportsSarif toolVersionText [])
-                FmtText    -> unless (cliQuiet cli) (TIO.putStrLn "No matching Markdown files found.")
+                FmtText    -> unless (cliQuiet cli) (TIO.putStrLn "No matching target files found.")
                 FmtCompact -> pure ()
                 FmtGithub  -> pure ()
               pure (Right ExitSuccess)

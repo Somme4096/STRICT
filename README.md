@@ -54,8 +54,9 @@ Every constituent and clause is checked under a static repository signature $\Ga
 
 $$\Gamma ; \Delta \vdash e : C[\rho, \kappa] \;\mathbf{!}\; (\mathcal{O}, \mathcal{W}) \dashv \Delta'$$
 
-### 0. Tagless-Final CommonMark + GFM Frontend (`Strict.Markdown.CommonMark`)
-- Zero-remapping span algebra: instantiates John MacFarlane's `commonmark` and `commonmark-extensions` typeclasses (`IsInline`, `IsBlock`, `HasPipeTable`, `HasStrikethrough`, `HasMath`, `HasTaskList`, `HasAlerts`) directly over an innermost-latched `SourceRange` stream, with no intermediate string stripping and no inverse offset-mapping table.
+### 0. Span-Exact CommonMark + GFM and Modal LaTeX Frontends (`Strict.Markdown.CommonMark`, `Strict.LaTeX.Parser`)
+- Zero-remapping CommonMark span algebra: instantiates John MacFarlane's `commonmark` and `commonmark-extensions` typeclasses (`IsInline`, `IsBlock`, `HasPipeTable`, `HasStrikethrough`, `HasMath`, `HasTaskList`, `HasAlerts`) directly over an innermost-latched `SourceRange` stream, with no intermediate string stripping and no inverse offset-mapping table.
+- Zero-expansion modal `LaTeX` frontend (`.tex`, `.latex`): `Parser` scans verbatim commands (`\verb`, `\lstinline`, `\mintinline`), math regions, and `%` comments before brace balancing so source offsets remain exact for `--fix`. `Parser` also resolves section headings, grammatical citations (`\cite`, `\citet`), cross-references (`\ref`, `\cref`), out-of-band footnotes, inline suppression comments, and `[latex]` macro policies (`E104_OpaqueMacro`).
 - Typographic pragmatics and compositional inline-code quotation (`Strict.Syntax.Quotation`, `E101_QuotationalAbuse`, `E103_CodeSwitchingSaturation`):
   - $\Gamma_{\text{ext}}$ is strictly exogenous, harvested exclusively from syntactic code declarations, polyglot build manifests such as `Cargo.toml`/`package.json`/`pyproject.toml`/`go.mod`/`*.cabal`, and `strict.toml`, rejecting empty signatures with `E000_EmptySignature`.
   - Well-formed object-language `` `code` `` mentions (identifiers, CLI flags, paths, expressions like `` `n=15` ``, and uppercase/underscored environment variables like `` `XXX_XXXX` ``) enter CCG as Quinean autonymous nominals ($\ulcorner s \urcorner : NP_\kappa \mid N_\kappa$), participating in Jackendoff (1984) Close Apposition (`External runtime \`@deepseek-ai/dsh\`` preserves left sortal head `runtime : Component`).
@@ -121,9 +122,9 @@ cabal install exe:strict --enable-optimization=2
 ## Usage
 
 ```bash
-# Create strict.toml and check Markdown files against the repository signature
+# Create strict.toml and check Markdown and LaTeX (.tex) files against the repository signature
 strict init
-strict check --repo . README.md docs/
+strict check --repo . README.md docs/ paper.tex
 
 # Emit single-line diagnostics without tooltips or source-snippet location marks
 strict check --format compact docs/

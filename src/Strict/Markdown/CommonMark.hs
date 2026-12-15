@@ -26,6 +26,7 @@ module Strict.Markdown.CommonMark
   , PieceKind (..)
   , RangeLatch (..)
   , InlinePiece (..)
+  , ProseRefKind (..)
   , ProsePieceKind (..)
   , ProsePiece (..)
   , SegmentKind (..)
@@ -38,6 +39,7 @@ module Strict.Markdown.CommonMark
   , DirectiveScope (..)
   , SuppressionDirective (..)
   , ParsedMarkdown (..)
+  , markdownToParsedDocument
   , parseCommonMarkDocument
   ) where
 
@@ -58,8 +60,7 @@ import Commonmark
   , sourceLine
   )
 import Commonmark.Extensions
-  ( AlertType
-  , ColAlignment
+  ( ColAlignment
   , HasAlerts (..)
   , HasMath (..)
   , HasPipeTable (..)
@@ -76,11 +77,10 @@ import Data.Array (Array, bounds, listArray, (!))
 import Data.Functor.Identity (runIdentity)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
-import Data.Map.Strict (Map)
-import qualified Data.Map.Strict as Map
 import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
+import Strict.Document.Types
 import Strict.Types.Span
 
 -- | Errors raised when CommonMark parsing fails.
@@ -93,46 +93,6 @@ renderMarkdownParseError :: MarkdownParseError -> Text
 renderMarkdownParseError = \case
   CommonMarkSyntaxError fp msg ->
     "CommonMark syntax error in \"" <> T.pack fp <> "\": " <> msg
-
--- | Valid CommonMark heading levels (ATX `#`..`######` and Setext `=`/`-`).
-data HeadingLevel
-  = H1
-  | H2
-  | H3
-  | H4
-  | H5
-  | H6
-  deriving stock (Eq, Ord, Enum, Bounded, Show)
-
--- | Convert a 'HeadingLevel' to its 1-indexed integer level (@1..6@).
-headingLevelToInt :: HeadingLevel -> Int
-headingLevelToInt = \case
-  H1 -> 1
-  H2 -> 2
-  H3 -> 3
-  H4 -> 4
-  H5 -> 5
-  H6 -> 6
-
-headingLevelMap :: Map Int HeadingLevel
-headingLevelMap =
-  Map.fromList [(headingLevelToInt h, h) | h <- [minBound .. maxBound]]
-
--- | Parse an integer into a bounded 'HeadingLevel' (@1..6@).
-parseHeadingLevel :: Int -> Maybe HeadingLevel
-parseHeadingLevel lvl = Map.lookup lvl headingLevelMap
-
-clampHeadingLevel :: Int -> HeadingLevel
-clampHeadingLevel lvl = case parseHeadingLevel lvl of
-  Just h  -> h
-  Nothing -> if lvl < 1 then H1 else H6
-
--- | Algebraic section header distinguishing the synthetic document preamble
--- from explicit ATX/Setext headings.
-data SectionHeader
-  = PreambleHeader
-  | HeadingHeader !HeadingLevel !Text !Span
-  deriving stock (Eq, Show)
 
 -- | Semantic provenance of an inline span emitted by the CommonMark parser.
 data PieceKind
@@ -160,23 +120,6 @@ data InlinePiece = InlinePiece
   , ipText    :: !Text
   , ipFocused :: !Bool -- ^ Inside *emph* or **strong** (Roothian focus F-marking)
   , ipRange   :: !RangeLatch
-  }
-  deriving stock (Eq, Show)
-
--- | Semantic provenance of retained prose pieces inside a 'ProseSegment'
--- (making non-prose 'PieceSpace' and 'PieceDirective' unrepresentable).
-data ProsePieceKind
-  = ProseText
-  | ProseCode
-  | ProseMath
-  deriving stock (Eq, Ord, Show)
-
--- | Resolved inline prose token span ready for morphosyntactic supertagging.
-data ProsePiece = ProsePiece
-  { ppSpan    :: !Span
-  , ppKind    :: !ProsePieceKind
-  , ppFocused :: !Bool
-  , ppText    :: !Text
   }
   deriving stock (Eq, Show)
 
@@ -237,15 +180,6 @@ instance HasStrikethrough CMInlines where
 instance HasMath CMInlines where
   inlineMath t  = CMInlines [InlinePiece PieceMath t False RangeUnlatched]
   displayMath t = CMInlines [InlinePiece PieceMath t False RangeUnlatched]
-
--- | Discourse attentional segment classification (Grosz & Sidner 1986).
-data SegmentKind
-  = SegParagraph
-  | SegListItem
-  | SegAlert !AlertType
-  | SegTableCell
-  | SegBlockQuote -- ^ Attributed / quoted discourse (exempt from authorial DRS blame)
-  deriving stock (Eq, Show)
 
 data BlockItem
   = BlkHeading !HeadingLevel !CMInlines !RangeLatch
@@ -387,64 +321,23 @@ isBlankInlines (CMInlines ps) = all isBlankPiece ps
       PieceCode      -> T.null (T.strip ipText)
       PieceMath      -> T.null (T.strip ipText)
 
--- | Scope of an inline Markdown HTML suppression directive (`<!-- strict-... -->`).
-data DirectiveScope
-  = DirDisableFile
-  | DirDisableNextLine
-  | DirDisableLine
-  | DirDisableBlock
-  | DirEnableBlock
-  deriving stock (Eq, Ord, Show)
-
-data SuppressionDirective = SuppressionDirective
-  { sdScope     :: !DirectiveScope
-  , sdSelectors :: ![Text]
-  , sdLine      :: !Int
-  , sdSpan      :: !Span
-  }
-  deriving stock (Eq, Show)
-
--- | Resolved prose segment with concrete 'Span's ready for morphosyntactic
--- supertagging.
-data ProseSegment = ProseSegment
-  { psegKind   :: !SegmentKind
-  , psegSpan   :: !Span
-  , psegPieces :: ![ProsePiece]
-  }
-  deriving stock (Eq, Show)
-
--- | Parsed heading-delimited section or document preamble.
-data ParsedSection = ParsedSection
-  { psecFile     :: !FilePath
-  , psecHeader   :: !SectionHeader
-  , psecSegments :: ![ProseSegment]
-  }
-  deriving stock (Eq, Show)
-
--- | Section heading level (@1..6@ for headings; @0@ for preamble).
-psecLevel :: ParsedSection -> Int
-psecLevel ParsedSection { psecHeader } = case psecHeader of
-  PreambleHeader               -> 0
-  HeadingHeader lvl _title _sp -> headingLevelToInt lvl
-
--- | Section heading title (or @\"(Preamble)\"@ for document preamble).
-psecTitle :: ParsedSection -> Text
-psecTitle ParsedSection { psecHeader } = case psecHeader of
-  PreambleHeader               -> "(Preamble)"
-  HeadingHeader _lvl title _sp -> title
-
--- | Source span of the section heading (or 'dummySpan' for preamble).
-psecTitleSpan :: ParsedSection -> Span
-psecTitleSpan ParsedSection { psecFile, psecHeader } = case psecHeader of
-  PreambleHeader               -> dummySpan psecFile
-  HeadingHeader _lvl _title sp -> sp
-
 data ParsedMarkdown = ParsedMarkdown
   { pmSections   :: ![ParsedSection]
   , pmInlineCode :: ![(Text, Span)]        -- ^ All inline `code` spans harvested directly from AST
   , pmDirectives :: ![SuppressionDirective] -- ^ Parsed `<!-- strict-... -->` suppression directives
   }
   deriving stock (Eq, Show)
+
+-- | Lift a 'ParsedMarkdown' value into the shared 'ParsedDocument' IR.
+markdownToParsedDocument :: ParsedMarkdown -> ParsedDocument
+markdownToParsedDocument ParsedMarkdown { pmSections, pmInlineCode, pmDirectives } =
+  ParsedDocument
+    { pdFormat      = FormatMarkdown
+    , pdSections    = pmSections
+    , pdInlineCode  = pmInlineCode
+    , pdDirectives  = pmDirectives
+    , pdDiagnostics = []
+    }
 
 -- | Explicit state machine for partitioning linear CommonMark blocks into
 -- heading-delimited 'ParsedSection's (segment lists accumulate in reverse order
@@ -522,40 +415,12 @@ extractDirectives fp lineOffs = concatMap fromBlock
       PieceCode  -> Nothing
       PieceMath  -> Nothing
 
-directiveScopeMap :: Map Text DirectiveScope
-directiveScopeMap =
-  Map.fromList
-    [ ("strict-disable-file", DirDisableFile)
-    , ("strict-disable-next-line", DirDisableNextLine)
-    , ("strict-disable-line", DirDisableLine)
-    , ("strict-disable", DirDisableBlock)
-    , ("strict-enable", DirEnableBlock)
-    ]
-
 parseDirectiveComment :: Span -> Text -> Maybe SuppressionDirective
 parseDirectiveComment sp rawHtml =
   let stripped = T.strip rawHtml
   in if "<!--" `T.isPrefixOf` stripped && "-->" `T.isSuffixOf` stripped
-       then
-         let inner = T.strip (T.drop 4 (T.dropEnd 3 stripped))
-             -- Strip optional rationale introduced by `-- reason`
-             beforeReason = fst (T.breakOn " --" inner)
-             toks = filter (not . T.null) $
-               T.words (T.map (\c -> if c == ',' then ' ' else c) beforeReason)
-         in case toks of
-              [] -> Nothing
-              cmd : sels ->
-                case Map.lookup (T.toCaseFold cmd) directiveScopeMap of
-                  Just scope -> mk scope sels
-                  Nothing    -> Nothing
+       then parseDirectiveBody sp (T.drop 4 (T.dropEnd 3 stripped))
        else Nothing
-  where
-    mk scope sels = Just SuppressionDirective
-      { sdScope     = scope
-      , sdSelectors = sels
-      , sdLine      = posLine (spanStart sp)
-      , sdSpan      = sp
-      }
 
 -- | Precompute 0-indexed character offset at the start of every 1-indexed line
 -- (plus an EOF sentinel bounded by @T.length txt@) so Parsec @(line, col)@
@@ -741,12 +606,16 @@ coalesceTouchingPieces fp lineOffs rawPs =
             Nothing -> Nothing
             Just s2 ->
               case ppKind p1 of
-                ProseCode -> Nothing
-                ProseMath -> Nothing
+                ProseAtom   -> Nothing
+                ProseCode   -> Nothing
+                ProseMath   -> Nothing
+                ProseRef {} -> Nothing
                 ProseText ->
                   case ppKind p2 of
-                    ProseCode -> Nothing
-                    ProseMath -> Nothing
+                    ProseAtom   -> Nothing
+                    ProseCode   -> Nothing
+                    ProseMath   -> Nothing
+                    ProseRef {} -> Nothing
                     ProseText
                       | ppFocused p1 == ppFocused p2
                       , spanStart s1 /= spanEnd s1

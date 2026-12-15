@@ -64,7 +64,9 @@ library
     Strict.Semantics.LogicalForm
     Strict.Env.SymbolTable
     Strict.Env.Harvester
+    Strict.Document.Types
     Strict.Markdown.CommonMark
+    Strict.LaTeX.Parser
     Strict.Lexicon.Supertagger
     Strict.Syntax.Quotation
     Strict.Syntax.CCG

@@ -51,6 +51,7 @@ import Strict.Markdown.CommonMark
   , ParsedSection (..)
   , ProsePiece (..)
   , ProsePieceKind (..)
+  , ProseRefKind (..)
   , ProseSegment (..)
   , parseCommonMarkDocument
   )
@@ -63,8 +64,9 @@ import Strict.Types.Span
 -- | Provenance classification of a surface token.
 data TokenKind
   = TokProse
-  | TokInlineCode -- ^ Backtick-quoted literal identifier from CommonMark `code`
-  | TokInlineMath -- ^ TeX math literal from CommonMark `$...$`
+  | TokInlineCode -- ^ Backtick-quoted or \texttt/\verb literal identifier
+  | TokInlineMath -- ^ TeX math literal ($...$, \(...\), \[...\])
+  | TokRef !ProseRefKind -- ^ LaTeX citation, cross-reference, or nominal macro atom
   deriving stock (Eq, Ord, Show)
 
 data Token = Token
@@ -82,6 +84,7 @@ tokIsCode Token { tokKind } = case tokKind of
   TokInlineCode -> True
   TokProse      -> False
   TokInlineMath -> False
+  TokRef {}     -> False
 
 -- | Total predicate checking whether a token originated from inline @$math$@.
 tokIsMath :: Token -> Bool
@@ -89,6 +92,7 @@ tokIsMath Token { tokKind } = case tokKind of
   TokInlineMath -> True
   TokProse      -> False
   TokInlineCode -> False
+  TokRef {}     -> False
 
 -- | Grosz & Sidner (1986) discourse-segment boundary marker for a sentence.
 data SegmentBoundary
@@ -174,6 +178,10 @@ tokenizeProseSegments = concatMap segmentToSentences
         [ Token ppText (T.toCaseFold ppText) TokInlineCode ppFocused ppSpan ]
       ProseMath ->
         [ Token ppText (T.toCaseFold ppText) TokInlineMath ppFocused ppSpan ]
+      ProseAtom ->
+        [ Token ppText (T.toCaseFold ppText) TokProse ppFocused ppSpan ]
+      ProseRef refKind ->
+        [ Token ppText (T.toCaseFold ppText) (TokRef refKind) ppFocused ppSpan ]
       ProseText ->
         let Pos startLn startCol startOff = spanStart ppSpan
         in scanTokens (spanFile ppSpan) ppFocused startLn startCol startOff ppText
@@ -296,6 +304,7 @@ isProseToken Token { tokKind } = case tokKind of
   TokProse      -> True
   TokInlineCode -> False
   TokInlineMath -> False
+  TokRef {}     -> False
 
 contractionMap :: Map Text (Text, Text)
 contractionMap = Map.fromList
@@ -498,6 +507,46 @@ supertagTokenWith lexPol symTbl Token { tokSurface, tokLower, tokKind, tokFocuse
     TokInlineMath -> case parseMathMeasure tokSurface of
       Right pm -> measureSupertagsFrom pm
       Left {}  -> nonMeasureMathSupertags
+
+    -- LaTeX Citations, Cross-References, and Nominal Macro Atoms
+    TokRef refKind -> case refKind of
+      RefParentheticalCite ->
+        let modSem = plainMod tokLower Intersective TopSort AnimInanimatePassive Nothing False Nothing
+            ent = EntityRef
+              { entHeadLemma = "citation"
+              , entSurface   = tokSurface
+              , entStatus    = StdPrimitive tokSurface
+              , entSort      = Data
+              , entRole      = RoleObj
+              , entMods      = []
+              , entFocus     = focMark
+              , entSpan      = tokSpan
+              }
+        in [ lexDeriv (Slash Bwd (plainSlash TopSort) vpCat vpCat) (SemMod modSem) emptyBag
+           , lexDeriv (Slash Fwd (plainSlash TopSort) vpCat vpCat) (SemMod modSem) emptyBag
+           , lexDeriv (CatNP Data) (SemNP ent False []) emptyBag
+           ]
+      RefTextualCite ->
+        nominalRefSupertags (StdPrimitive tokSurface) Agent emptyBag
+      RefCrossRef ->
+        nominalRefSupertags (StdPrimitive tokSurface) Data emptyBag
+      RefNominalMacro ->
+        let (st, sSort, wit) = case lookupCaseExactSymbol tokSurface symTbl of
+              Just entry ->
+                let sid = symId entry
+                    srt = symSort entry
+                    w   = if srt == Fault then emitWitness (WConcreteSymbol sid LocusClauseEvent tokSpan) else emptyBag
+                in (Grounded sid, srt, w)
+              Nothing ->
+                case lookupExactSymbol tokSurface symTbl of
+                  Just entry ->
+                    let sid = symId entry
+                        srt = symSort entry
+                        w   = if srt == Fault then emitWitness (WConcreteSymbol sid LocusClauseEvent tokSpan) else emptyBag
+                    in (Grounded sid, srt, w)
+                  Nothing ->
+                    (StdPrimitive tokSurface, Artifact, emptyBag)
+        in nominalRefSupertags st sSort wit
 
     -- Surface Prose Tokens
     TokProse
@@ -786,6 +835,34 @@ supertagTokenWith lexPol symTbl Token { tokSurface, tokLower, tokKind, tokFocuse
       in [ lexDeriv (Slash Bwd (plainSlash TopSort) vpCat vpCat) (SemMod modSem) emptyBag
          , lexDeriv (Slash Fwd (plainSlash TopSort) (CatN TopSort) (CatN TopSort)) (SemMod modSem) emptyBag
          , lexDeriv (CatNP Abstract) (SemNP ent False []) emptyBag
+         ]
+
+    nominalRefSupertags :: RefStatus -> OntoSort -> CoeffectBag -> [Deriv]
+    nominalRefSupertags st sSort wit =
+      let ent = EntityRef
+            { entHeadLemma = tokSurface
+            , entSurface   = tokSurface
+            , entStatus    = st
+            , entSort      = sSort
+            , entRole      = RoleSubj
+            , entMods      = []
+            , entFocus     = focMark
+            , entSpan      = tokSpan
+            }
+          nom = NomSem
+            { nsHeadLemma = tokSurface
+            , nsSurface   = tokSurface
+            , nsStatus    = st
+            , nsSort      = sSort
+            , nsMods      = []
+            , nsFocus     = focMark
+            , nsAttaches  = []
+            , nsPrecond   = False
+            , nsBareNP    = True
+            , nsIsCode    = True
+            }
+      in [ lexDeriv (CatNP sSort) (SemNP ent False []) wit
+         , lexDeriv (CatN sSort) (SemNom nom) wit
          ]
 
     lexDeriv :: Cat -> SemVal -> CoeffectBag -> Deriv

@@ -16,6 +16,8 @@ GHC = "Component"
 GHC2021 = "Protocol"
 CommonMark = "Protocol"
 GFM = "Protocol"
+LaTeX = "Protocol"
+Parser = "Component"
 Quotation = "Component"
 CenteringQUD = "Component"
 EntityGrid = "Component"
@@ -49,7 +51,7 @@ allow_code_atoms = [
 ]
 
 [files]
-include = ["**/*.md", "**/*.markdown"]
+include = ["**/*.md", "**/*.markdown", "**/*.tex", "**/*.latex"]
 exclude = [
   ".git/**",
   "dist-newstyle/**",

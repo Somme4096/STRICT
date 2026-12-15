@@ -209,6 +209,7 @@ data ValueOption
   | OptConfig
   | OptFormat
   | OptAllow
+  | OptInfo
   | OptWarn
   | OptDeny
   | OptForbid
@@ -262,6 +263,7 @@ valueOptionFlag = \case
   OptConfig        -> "--config"
   OptFormat        -> "--format"
   OptAllow         -> "--allow"
+  OptInfo          -> "--info"
   OptWarn          -> "--warn"
   OptDeny          -> "--deny"
   OptForbid        -> "--forbid"
@@ -436,6 +438,8 @@ parseCliArgs = go ScanOptions defaultCLI
           Left fmtErr -> Left (UnknownFormatOption fmtErr)
       OptAllow ->
         Right (appendRuleOverride LevelAllow val acc)
+      OptInfo ->
+        Right (appendRuleOverride LevelInfo val acc)
       OptWarn ->
         Right (appendRuleOverride LevelWarn val acc)
       OptDeny ->
@@ -544,7 +548,7 @@ usageText = T.unlines
   , "STRICT -- Syntactic Type-checker for Relational Inference, Collocation, and Terminology"
   , ""
   , "Commands:"
-  , "  check <paths...>       Type-check Markdown files or directories (default)"
+  , "  check <paths...>       Type-check Markdown and LaTeX (.tex) files or directories (default)"
   , "  rules                  List all diagnostic rules, bands, stability tiers & active levels"
   , "  explain <CODE|SLUG>    Show formal judgment, literature citation & examples for a rule"
   , "  init                   Scaffold a starter `strict.toml` in --repo or current directory"
@@ -557,6 +561,7 @@ usageText = T.unlines
   , "  --profile <strict|standard|relaxed>    Select baseline rule enforcement profile"
   , "  --select <CODE|SLUG|BAND|PILLAR>       Only run rules matching selector (repeatable)"
   , "  --allow <SELECTOR>                     Suppress matching rule(s) (repeatable)"
+  , "  --info <SELECTOR>                      Downgrade matching rule(s) to info notices"
   , "  --warn <SELECTOR>                      Downgrade matching rule(s) to warnings"
   , "  --deny <SELECTOR>                      Promote matching rule(s) to errors"
   , "  --forbid <SELECTOR>                    Enforce as non-suppressible error"
@@ -564,14 +569,14 @@ usageText = T.unlines
   , "  --include <glob>                       Override file include glob (repeatable)"
   , "  --exclude <glob>                       Append file exclude glob (repeatable)"
   , "  --no-ignore                            Bypass [files] exclude globs during dir walk"
-  , "  --report-unused-directives             Warn on unused `<!-- strict-disable* -->` comments"
+  , "  --report-unused-directives             Warn on unused inline strict-disable comments"
   , ""
   , "Execution & Output Options:"
   , "  --repo <dir>                           Harvest closed-world signature \\Gamma_ext from repo"
   , "  --format <text|compact|json|sarif|github>  Diagnostic output format (default: text)"
   , "  --fix                                  Apply safe deterministic rewrites in-place"
   , "  --fix-dry-run                          Preview safe rewrites as a unified-style diff"
-  , "  --stdin [--stdin-filename <name>]      Read Markdown prose from stdin"
+  , "  --stdin [--stdin-filename <name>]      Read Markdown or LaTeX prose from stdin"
   , "  --parser <chart-nf|sr-greedy|sr-beam>  Select categorial parser"
   , "  --discourse <centering-qud|entity-grid|both>"
   , "  --structure <jaccard-gini|jsd|both>"

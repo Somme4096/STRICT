@@ -40,8 +40,10 @@ module Strict.Syntax.Quotation
   , checkMLFStatus
   , checkMLFSaturation
   , inspectCodeToken
+  , inspectCodeTokenFor
   , analyzeAndUnwrapSentenceQuotes
   , analyzeAndUnwrapSentenceQuotesWith
+  , analyzeAndUnwrapSentenceQuotesFor
   , hasObjectLanguageOrthography
   , hasObjectLanguageOrthographyWith
   ) where
@@ -61,6 +63,7 @@ import Strict.Config
   , defaultThresholdConfig
   , emptyLexiconPolicy
   )
+import Strict.Document.Types (DocumentFormat (..), formatInlineCode)
 import Strict.Env.SymbolTable
   ( SymbolEntry (..)
   , SymbolTable
@@ -180,12 +183,28 @@ analyzeAndUnwrapSentenceQuotesWith
   -> SectionRole
   -> NonEmpty Token
   -> (NonEmpty Token, [Diagnostic])
-analyzeAndUnwrapSentenceQuotesWith thresh lexPol symTbl secRole toks0 =
+analyzeAndUnwrapSentenceQuotesWith =
+  analyzeAndUnwrapSentenceQuotesFor FormatMarkdown
+
+-- | Format- and policy-aware compositional `code` quotation validator emitting
+-- Markdown backticks or LaTeX @\texttt{...}@ in synthesized 'EditPatch'es.
+analyzeAndUnwrapSentenceQuotesFor
+  :: DocumentFormat
+  -> ThresholdConfig
+  -> LexiconPolicy
+  -> SymbolTable
+  -> SectionRole
+  -> NonEmpty Token
+  -> (NonEmpty Token, [Diagnostic])
+analyzeAndUnwrapSentenceQuotesFor docFmt thresh lexPol symTbl secRole toks0 =
   let (toks1, morphDiags) = checkFreeMorphemeConstraint toks0
       (toks2, quoteDiags) = walkContext WalkStart toks1
       mlfDiags            = checkMLFSaturation thresh secRole toks2
   in (toks2, morphDiags <> quoteDiags <> mlfDiags)
   where
+    fmtCode :: Text -> Text
+    fmtCode = formatInlineCode docFmt
+
     -- Step 1: Poplack (1980) Free-Morpheme Constraint on zero-gap affixation
     checkFreeMorphemeConstraint :: NonEmpty Token -> (NonEmpty Token, [Diagnostic])
     checkFreeMorphemeConstraint (t0 :| ts0) =
@@ -195,6 +214,7 @@ analyzeAndUnwrapSentenceQuotesWith thresh lexPol symTbl secRole toks0 =
       in case tokKind t0 of
            TokProse      -> passThrough
            TokInlineMath -> passThrough
+           TokRef {}     -> passThrough
            TokInlineCode -> case ts0 of
              [] -> passThrough
              (t1 : rest1) ->
@@ -292,7 +312,7 @@ analyzeAndUnwrapSentenceQuotesWith thresh lexPol symTbl secRole toks0 =
                       { patchSummary =
                           "Use analytic plural periphrasis for `" <> stem <> "`"
                       , patchTargetSpan = fullSpan
-                      , patchReplacement = "`" <> stem <> "` instances"
+                      , patchReplacement = fmtCode stem <> " instances"
                       , patchApplicability = PatchSafe
                       }
                   ]
@@ -302,7 +322,7 @@ analyzeAndUnwrapSentenceQuotesWith thresh lexPol symTbl secRole toks0 =
                       { patchSummary =
                           "Rewrite past/participial code-switch `" <> stem <> "` + \"-" <> suf <> "\" into analytic prose"
                       , patchTargetSpan = fullSpan
-                      , patchReplacement = "<verb> `" <> stem <> "`"
+                      , patchReplacement = "<verb> " <> fmtCode stem
                       , patchApplicability = PatchPlaceholder
                       }
                   ]
@@ -311,7 +331,7 @@ analyzeAndUnwrapSentenceQuotesWith thresh lexPol symTbl secRole toks0 =
                       { patchSummary =
                           "Rewrite progressive/gerund code-switch `" <> stem <> "` + \"-" <> suf <> "\" into analytic prose"
                       , patchTargetSpan = fullSpan
-                      , patchReplacement = "<verb-ing> `" <> stem <> "`"
+                      , patchReplacement = "<verb-ing> " <> fmtCode stem
                       , patchApplicability = PatchPlaceholder
                       }
                   ]
@@ -320,7 +340,7 @@ analyzeAndUnwrapSentenceQuotesWith thresh lexPol symTbl secRole toks0 =
                       { patchSummary =
                           "Rewrite comparative/agentive code-switch `" <> stem <> "` + \"-" <> suf <> "\" into analytic prose"
                       , patchTargetSpan = fullSpan
-                      , patchReplacement = "`" <> stem <> "` <noun>"
+                      , patchReplacement = fmtCode stem <> " <noun>"
                       , patchApplicability = PatchPlaceholder
                       }
                   ]
@@ -386,9 +406,11 @@ analyzeAndUnwrapSentenceQuotesWith thresh lexPol symTbl secRole toks0 =
         (tok, stepProseState curSt tok, [])
       TokInlineMath ->
         (tok, WalkAfterProse tok NotInDetPhrase, [])
+      TokRef {} ->
+        (tok, WalkAfterProse tok NotInDetPhrase, [])
       TokInlineCode ->
         let nextNeighbor   = classifyRightNeighbor restToks
-            verdict        = inspectCodeToken lexPol symTbl curSt nextNeighbor tok
+            verdict        = inspectCodeTokenFor docFmt lexPol symTbl curSt nextNeighbor tok
             (tOut, diags)  = codeTokenVerdictResult tok verdict
             nextSt         = case verdict of
               CodeAccepted    -> WalkAfterCode tOut
@@ -436,12 +458,14 @@ analyzeAndUnwrapSentenceQuotesWith thresh lexPol symTbl secRole toks0 =
           | otherwise -> NextWord x
         TokInlineCode -> NextWord x
         TokInlineMath -> NextWord x
+        TokRef {}     -> NextWord x
 
 isProseTok :: Token -> Bool
 isProseTok Token { tokKind } = case tokKind of
   TokProse      -> True
   TokInlineCode -> False
   TokInlineMath -> False
+  TokRef {}     -> False
 
 boundMorphemeMap :: Map Text BoundMorpheme
 boundMorphemeMap = Map.fromList
@@ -462,8 +486,8 @@ classifyBoundMorpheme w = Map.lookup w boundMorphemeMap
 sentenceBoundaryPuncts :: [Text]
 sentenceBoundaryPuncts = [",", ".", ";", ":", "!", "?", ")", "("]
 
--- | Inspect a single backticked `Token` in its immediate syntactic frame
--- (`QuoteWalkState` and `RightNeighbor`).
+-- | Inspect a single inline-code `Token` in its immediate syntactic frame
+-- (`QuoteWalkState` and `RightNeighbor`) using Markdown backtick formatting.
 inspectCodeToken
   :: LexiconPolicy
   -> SymbolTable
@@ -471,7 +495,18 @@ inspectCodeToken
   -> RightNeighbor
   -> Token
   -> CodeTokenVerdict
-inspectCodeToken lexPol@LexiconPolicy { lpAllowMetaphors, lpDenyTerms } symTbl walkSt nextNeighbor tok@Token { tokSurface, tokLower, tokSpan }
+inspectCodeToken = inspectCodeTokenFor FormatMarkdown
+
+-- | Format-aware variant of 'inspectCodeToken'.
+inspectCodeTokenFor
+  :: DocumentFormat
+  -> LexiconPolicy
+  -> SymbolTable
+  -> QuoteWalkState
+  -> RightNeighbor
+  -> Token
+  -> CodeTokenVerdict
+inspectCodeTokenFor docFmt lexPol@LexiconPolicy { lpAllowMetaphors, lpDenyTerms } symTbl walkSt nextNeighbor tok@Token { tokSurface, tokLower, tokSpan }
   -- 1. Genuine object-language orthography (`HttpRouter`, `n=15`, `--flag`, `a/b`,
   --    `Cargo.toml`, `XXX_XXXX`, `rdsh web`, 1-char variable `x`, reserved keyword `true`)
   | checkOrthographyWith lexPol tokSurface tokLower =
@@ -557,7 +592,7 @@ inspectCodeToken lexPol@LexiconPolicy { lpAllowMetaphors, lpDenyTerms } symTbl w
                       { patchSummary =
                           "Or cite exact-case symbol `" <> unSymbolId (symId e) <> "` from \\Gamma_ext"
                       , patchTargetSpan = tokSpan
-                      , patchReplacement = "`" <> unSymbolId (symId e) <> "`"
+                      , patchReplacement = formatInlineCode docFmt (unSymbolId (symId e))
                       , patchApplicability = PatchSafe
                       }
                   ]
@@ -639,6 +674,7 @@ checkMLFStatus ThresholdConfig { tcMlfMaxIslands, tcMlfMinCodePct } secRole toks
       TokProse      -> tokSurface t `notElem` sentenceBoundaryPuncts
       TokInlineCode -> True
       TokInlineMath -> True
+      TokRef {}     -> True
 
     contentToks :: [Token]
     contentToks = filter isContentTok toks
@@ -670,6 +706,8 @@ checkMLFStatus ThresholdConfig { tcMlfMaxIslands, tcMlfMinCodePct } secRole toks
           InMatrixProse ->
             countIslands InMatrixProse rest
         TokInlineMath ->
+          countIslands InMatrixProse rest
+        TokRef {} ->
           countIslands InMatrixProse rest
 
     evalMLF :: MLFCheckResult
@@ -825,6 +863,7 @@ isMetalinguisticPrenominal = \case
         ]
     TokInlineCode -> False
     TokInlineMath -> False
+    TokRef {}     -> False
 
 -- | Detect active Matrix-Language functors, adverbs, prose adjectives, and
 -- finite / auxiliary-governed verbs wrapped in backticks.

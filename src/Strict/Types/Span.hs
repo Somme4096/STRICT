@@ -201,6 +201,7 @@ data LintCode
   | E101_QuotationalAbuse
   | E102_StructuralAmbiguity
   | E103_CodeSwitchingSaturation
+  | E104_OpaqueMacro
   | E201_UnboundMetaphor
   | E202_AliasCollision
   | E203_DanglingAnaphor
@@ -230,6 +231,7 @@ lintCodeTag = \case
   E101_QuotationalAbuse       -> "E101"
   E102_StructuralAmbiguity    -> "E102"
   E103_CodeSwitchingSaturation-> "E103"
+  E104_OpaqueMacro            -> "E104"
   E201_UnboundMetaphor        -> "E201"
   E202_AliasCollision         -> "E202"
   E203_DanglingAnaphor        -> "E203"
@@ -255,6 +257,7 @@ lintCodeSlug = \case
   E101_QuotationalAbuse       -> "quotational-abuse"
   E102_StructuralAmbiguity    -> "structural-ambiguity"
   E103_CodeSwitchingSaturation-> "code-switching-saturation"
+  E104_OpaqueMacro            -> "opaque-macro"
   E201_UnboundMetaphor        -> "unbound-metaphor"
   E202_AliasCollision         -> "alias-collision"
   E203_DanglingAnaphor        -> "dangling-anaphor"
@@ -291,6 +294,7 @@ lintBandOf = \case
   E101_QuotationalAbuse        -> BandE1
   E102_StructuralAmbiguity     -> BandE1
   E103_CodeSwitchingSaturation -> BandE1
+  E104_OpaqueMacro             -> BandE1
   E201_UnboundMetaphor         -> BandE2
   E202_AliasCollision          -> BandE2
   E203_DanglingAnaphor         -> BandE2
@@ -329,6 +333,7 @@ lintPillar = \case
   E101_QuotationalAbuse       -> PillarSyntax
   E102_StructuralAmbiguity    -> PillarSyntax
   E103_CodeSwitchingSaturation-> PillarSyntax
+  E104_OpaqueMacro            -> PillarSyntax
   E201_UnboundMetaphor        -> PillarTerminology
   E202_AliasCollision         -> PillarTerminology
   E203_DanglingAnaphor        -> PillarTerminology
@@ -354,6 +359,7 @@ lintDefaultSeverity = \case
   E101_QuotationalAbuse       -> SevError
   E102_StructuralAmbiguity    -> SevWarning
   E103_CodeSwitchingSaturation-> SevWarning
+  E104_OpaqueMacro            -> SevInfo
   E201_UnboundMetaphor        -> SevError
   E202_AliasCollision         -> SevWarning
   E203_DanglingAnaphor        -> SevError
@@ -379,6 +385,7 @@ lintStability = \case
   E101_QuotationalAbuse       -> StabilityCore
   E102_StructuralAmbiguity    -> StabilityStandard
   E103_CodeSwitchingSaturation-> StabilityHeuristic
+  E104_OpaqueMacro            -> StabilityStandard
   E201_UnboundMetaphor        -> StabilityCore
   E202_AliasCollision         -> StabilityCore
   E203_DanglingAnaphor        -> StabilityCore
@@ -405,6 +412,7 @@ lintFormalRule = \case
   E101_QuotationalAbuse       -> "T-Quotation (Quine-Potts Opacity, Poplack & Longobardi)"
   E102_StructuralAmbiguity    -> "T-UniqueLF (Quotiented Attachment Determinism)"
   E103_CodeSwitchingSaturation-> "T-Quote-MLF (Myers-Scotton Matrix-Language Frame)"
+  E104_OpaqueMacro            -> "T-MacroClosed (Closed-World LaTeX Macro Interpretation)"
   E201_UnboundMetaphor        -> "T-Ground (Closed-World Signature)"
   E202_AliasCollision         -> "T-UniqueLexicalization (Bijective Denotation)"
   E203_DanglingAnaphor        -> "T-AnaphBound (Non-Empty Antecedent Frontier)"
@@ -430,6 +438,7 @@ lintCitation = \case
   E101_QuotationalAbuse       -> "Quine (1940); Poplack (1980); Longobardi (1994); Heim (1991); Percus (2006); Potts (2007)"
   E102_StructuralAmbiguity    -> "Eisner (1996); Steedman (2000)"
   E103_CodeSwitchingSaturation-> "Myers-Scotton (1993)"
+  E104_OpaqueMacro            -> "Knuth (1984), Montague (1970)"
   E201_UnboundMetaphor        -> "Closed-World Signature Typing"
   E202_AliasCollision         -> "Bijective Referent Lexicalization"
   E203_DanglingAnaphor        -> "Kamp & Reyle (1993); Grosz, Joshi & Weinstein (1995)"
