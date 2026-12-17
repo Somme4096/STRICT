@@ -19,6 +19,7 @@ module Strict.CLI
   , renderHarvestJson
   , usageText
   , formatToolVersion
+  , renderVersionBanner
   ) where
 
 import Data.List (isPrefixOf)
@@ -539,6 +540,42 @@ renderHarvestJson entries =
 -- | Format a Cabal 'Version' into CLI text.
 formatToolVersion :: Version -> Text
 formatToolVersion = T.pack . showVersion
+
+-- | Render the CLI version banner with optional ANSI red logo and inverted italic acronym expansion.
+renderVersionBanner :: RenderOptions -> Version -> Text
+renderVersionBanner RenderOptions { roUseColor } ver =
+  let applyAnsi :: Text -> Text -> Text
+      applyAnsi code txt =
+        if roUseColor
+          then "\ESC[" <> code <> "m" <> txt <> "\ESC[0m"
+          else txt
+      red :: Text -> Text
+      red = applyAnsi "31"
+      italic :: Text -> Text
+      italic = applyAnsi "3"
+      bannerLines :: [Text]
+      bannerLines =
+        [ red "   _______________  ________________"
+        , red "  / ___/_  __/ __ \\/  _/ ____/_  __/"
+        , red "  \\__ \\ / / / /_/ // // /     / /   "
+        , red " ___/ // / / _, _// // /___  / /    "
+        , red "/____//_/ /_/ |_/___/\\____/ /_/" <> "     by @Somme4096"
+        , ""
+        , "S"
+            <> italic "yntactic "
+            <> "T"
+            <> italic "ype-checker for "
+            <> "R"
+            <> italic "elational "
+            <> "I"
+            <> italic "nference, "
+            <> "C"
+            <> italic "ollocation, and "
+            <> "T"
+            <> italic "erminology"
+        , "version " <> formatToolVersion ver
+        ]
+  in T.unlines bannerLines
 
 -- | Top-level CLI help banner.
 usageText :: Text

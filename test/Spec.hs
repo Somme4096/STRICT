@@ -14,6 +14,7 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import qualified Data.Text.IO as TIO
+import Data.Version (makeVersion)
 import Strict.CLI
 import Strict.Config
 import Strict.Diagnostics.Explain
@@ -2091,6 +2092,21 @@ directivesAutoFixAndCliTests =
                 (UnknownRuleSelector "E999")
                 (mergeCliConfig (defaultCLI { cliSelectSelectors = ["E999"] }) defaultStrictConfig)
             ])
+     , testPure "Strict.CLI.renderVersionBanner renders red ASCII art, inverted italic expansion, and version"
+         (let ver = makeVersion [0, 9, 17]
+              colored = renderVersionBanner defaultRenderOptions ver
+              plain = renderVersionBanner (defaultRenderOptions { roUseColor = False }) ver
+          in assertAll "renderVersionBanner"
+               [ assertBool "colored banner has red ANSI logo" ("\ESC[31m" `T.isInfixOf` colored)
+               , assertBool "colored banner keeps initials upright and italicizes remainder"
+                   ("S\ESC[3myntactic \ESC[0mT\ESC[3mype-checker" `T.isInfixOf` colored)
+               , assertBool "colored banner omits markdown bold" (not ("**" `T.isInfixOf` colored))
+               , assertBool "colored banner ends with version line" ("\nversion 0.9.17\n" `T.isSuffixOf` colored)
+               , assertBool "plain banner has no ANSI escapes" (not ("\ESC[" `T.isInfixOf` plain))
+               , assertBool "plain banner includes attribution" ("by @Somme4096" `T.isInfixOf` plain)
+               , assertBool "plain banner includes clean expansion and version"
+                   ("Syntactic Type-checker for Relational Inference, Collocation, and Terminology\nversion 0.9.17\n" `T.isSuffixOf` plain)
+               ])
      ]
 
 -- =============================================================================

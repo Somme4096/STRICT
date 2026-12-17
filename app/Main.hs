@@ -36,6 +36,7 @@ import Strict.Diagnostics.Render
   , RenderOptions (..)
   , SeverityCounts (..)
   , countSeverities
+  , defaultRenderOptions
   , renderDiagnostics
   , renderReportsJson
   , renderReportsSarif
@@ -135,7 +136,8 @@ main = do
       TIO.putStr usageText
       exitSuccess
     Right ActionVersion -> do
-      TIO.putStrLn ("strict " <> toolVersionText)
+      let renderOpts = defaultRenderOptions { roUseColor = "--no-color" `notElem` rawArgs }
+      TIO.putStr (renderVersionBanner renderOpts version)
       exitSuccess
     Right (ActionRun cli) -> do
       t0 <- getCurrentTime
