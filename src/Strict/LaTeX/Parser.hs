@@ -527,6 +527,18 @@ parseLaTeXNodes latexPol fp docText = do
           let fullSp = spanBetween fp (tcPos startCur) (tcPos afterInline)
           scanNodes scope (TexVerb fullSp rawCode : accRev) afterInline
 
+      | cmdName `elem` ["newcommand", "renewcommand", "providecommand", "DeclareRobustCommand", "DeclareMathOperator"] = do
+          afterDef <- skipModalCommandDef 1 afterCmd
+          scanNodes scope accRev afterDef
+
+      | cmdName `elem` ["newenvironment", "renewenvironment"] = do
+          afterDef <- skipModalCommandDef 2 afterCmd
+          scanNodes scope accRev afterDef
+
+      | cmdName `elem` ["def", "gdef", "edef", "xdef"] = do
+          afterDef <- skipModalTeXDef afterCmd
+          scanNodes scope accRev afterDef
+
       | cmdName == "begin" && not isStar = do
           (envName, afterEnvArg) <- readEnvironmentName "\\begin" cmdSp afterCmd
           let openEnvSp = spanBetween fp (tcPos startCur) (tcPos afterEnvArg)
@@ -662,6 +674,13 @@ skipRequiredRawBraceArg cmdLabel cmdSp cur0 =
     go openSp depth cur = case T.uncons (tcInput cur) of
       Nothing -> Left (UnclosedBrace openSp)
       Just (c, _rest)
+        | c == '%' ->
+            let (_commentBody, afterComment) = scanCommentLine cur
+                afterNl = case stepCursor afterComment of
+                  Just (nlCh, nx) | nlCh == '\n' -> nx
+                  Just {} -> afterComment
+                  Nothing -> afterComment
+            in go openSp depth afterNl
         | c == '\\' ->
             let afterBs = advanceCursorN 1 cur
             in case stepCursor afterBs of
@@ -676,6 +695,99 @@ skipRequiredRawBraceArg cmdLabel cmdSp cur0 =
                  else go openSp (depth - 1) nxt
         | otherwise ->
             go openSp depth (advanceCursorN 1 cur)
+
+skipWhitespaceAndComments :: TexCursor -> TexCursor
+skipWhitespaceAndComments cur =
+  case T.uncons (tcInput cur) of
+    Nothing -> cur
+    Just (c, _rest)
+      | isSpace c ->
+          skipWhitespaceAndComments (advanceCursorN 1 cur)
+      | c == '%' ->
+          let (_body, afterComment) = scanCommentLine cur
+              afterNl = case stepCursor afterComment of
+                Just (nlCh, nx) | nlCh == '\n' -> nx
+                Just {} -> afterComment
+                Nothing -> afterComment
+          in skipWhitespaceAndComments afterNl
+      | otherwise -> cur
+
+skipOptionalRawBraceGroup :: TexCursor -> Either LaTeXParseError (Maybe TexCursor)
+skipOptionalRawBraceGroup cur0 =
+  let cur = skipWhitespaceAndComments cur0
+  in case T.uncons (tcInput cur) of
+       Just (ch, _rest)
+         | ch == '{' ->
+             let openSp = spanBetween (tcFile cur) (tcPos cur) (tcPos (advanceCursorN 1 cur))
+             in Just <$> skipRequiredRawBraceArg "\\newcommand" openSp cur
+       Just {} -> Right Nothing
+       Nothing -> Right Nothing
+
+skipAllRawBracketOptions :: TexCursor -> TexCursor
+skipAllRawBracketOptions cur0 =
+  let cur1 = skipWhitespaceAndComments cur0
+      cur2 = skipRawBracketOption cur1
+  in if posOffset (tcPos cur2) > posOffset (tcPos cur1)
+       then skipAllRawBracketOptions cur2
+       else cur0
+
+-- | Modally skip `\newcommand`, `\renewcommand`, `\newenvironment`, etc. so
+-- unexpanded `\begin{...}` or `\end{...}` inside macro bodies (such as IEEEtran's
+-- `\newcommand{\linebreakand}{\end{@IEEEauthorhalign}...\begin{@IEEEauthorhalign}}`)
+-- never corrupt active environment scopes.
+skipModalCommandDef :: Int -> TexCursor -> Either LaTeXParseError TexCursor
+skipModalCommandDef numBodies cur0 = do
+  let cur1 = skipWhitespaceAndComments cur0
+  afterTarget <- case T.uncons (tcInput cur1) of
+    Just (ch, _rest)
+      | ch == '{' -> do
+          mAfter <- skipOptionalRawBraceGroup cur1
+          pure $ case mAfter of
+            Just nx -> nx
+            Nothing -> cur1
+      | ch == '\\' ->
+          let afterBs = advanceCursorN 1 cur1
+              wLen    = T.length (T.takeWhile isAlpha (tcInput afterBs))
+          in pure (advanceCursorN (max 1 wLen) afterBs)
+    Just {} -> pure cur1
+    Nothing -> pure cur1
+  let afterOpts = skipAllRawBracketOptions afterTarget
+  consumeBodies numBodies afterOpts
+  where
+    consumeBodies :: Int -> TexCursor -> Either LaTeXParseError TexCursor
+    consumeBodies k cur
+      | k <= 0 = Right cur
+      | otherwise = do
+          mNext <- skipOptionalRawBraceGroup cur
+          case mNext of
+            Just nx -> consumeBodies (k - 1) nx
+            Nothing -> Right cur
+
+skipModalTeXDef :: TexCursor -> Either LaTeXParseError TexCursor
+skipModalTeXDef cur0 = do
+  let cur1 = skipWhitespaceAndComments cur0
+      afterTarget = case T.uncons (tcInput cur1) of
+        Just (ch, _rest)
+          | ch == '\\' ->
+              let afterBs = advanceCursorN 1 cur1
+                  wLen    = T.length (T.takeWhile isAlpha (tcInput afterBs))
+              in advanceCursorN (max 1 wLen) afterBs
+        Just {} -> cur1
+        Nothing -> cur1
+      atBody = advanceToOpenBrace afterTarget
+  mAfterBody <- skipOptionalRawBraceGroup atBody
+  pure $ case mAfterBody of
+    Just nx -> nx
+    Nothing -> afterTarget
+  where
+    advanceToOpenBrace :: TexCursor -> TexCursor
+    advanceToOpenBrace cur = case T.uncons (tcInput cur) of
+      Nothing -> cur
+      Just (c, _rest)
+        | c == '{'  -> cur
+        | c == '\n' -> cur
+        | c == '%'  -> cur
+        | otherwise -> advanceToOpenBrace (advanceCursorN 1 cur)
 
 scanVerbLiteral :: Span -> TexCursor -> Either LaTeXParseError (Text, TexCursor)
 scanVerbLiteral cmdSp cur =
@@ -1080,6 +1192,7 @@ builtinCommandMap =
            , "hfill", "vfill", "quad", "qquad", "enspace", "thinspace"
            , "negthinspace", "hline", "toprule", "midrule", "bottomrule"
            , "arraybackslash", "leavevmode", "strut"
+           , "raggedbottom", "flushbottom", "sloppy", "fussy"
            ]
        ]
     <> [ (c, CmdMetaIgnore 1)
@@ -1088,7 +1201,7 @@ builtinCommandMap =
            , "bibliographystyle", "addbibresource", "printbibliography"
            , "usepackage", "RequirePackage", "documentclass"
            , "input", "include", "includeonly", "includegraphics"
-           , "vspace", "hspace", "enlargethispage", "pagenumbering"
+           , "vspace", "hspace", "addvspace", "enlargethispage", "pagenumbering"
            , "pagestyle", "thispagestyle", "author", "date", "thanks"
            , "affiliation", "institute", "address", "email", "orcid"
            , "keywords", "ccsdesc", "acmConference", "acmBooktitle"
@@ -1107,7 +1220,7 @@ builtinCommandMap =
        ]
 
 data BuiltinEnvKind
-  = EnvProse
+  = EnvProse !Int -- ^ Number of mandatory brace specs before prose body (0 normally, 1 for minipage)
   | EnvList
   | EnvQuote
   | EnvFloat
@@ -1150,8 +1263,9 @@ builtinEnvMap =
     , ("titlepage", EnvSkip)
     , ("keywords", EnvSkip)
     , ("CCSXML", EnvSkip)
+    , ("minipage", EnvProse 1)
     ]
-    <> [ (e, EnvProse)
+    <> [ (e, EnvProse 0)
        | e <-
            [ "abstract", "theorem", "theorem*", "lemma", "lemma*"
            , "proposition", "proposition*", "corollary", "corollary*"
@@ -1159,7 +1273,7 @@ builtinEnvMap =
            , "note", "note*", "example", "example*", "proof"
            , "claim", "conjecture", "observation", "assumption"
            , "invariant", "property", "center", "flushleft", "flushright"
-           , "minipage", "tcolorbox", "mdframed", "framed"
+           , "tcolorbox", "mdframed", "framed"
            ]
        ]
 
@@ -1737,8 +1851,10 @@ lowerEnvironment latexPol outerKind isFoc envSp envName envNodes acc0
       case Map.lookup envName builtinEnvMap of
         Just EnvSkip ->
           pushBarrier acc0
-        Just EnvProse ->
-          lowerBlockEnv SegParagraph (dropOptionalBracket True envNodes) acc0
+        Just (EnvProse numSpecs) ->
+          let (_endSp, bodyNodes) =
+                consumeUpToNBraceArgs numSpecs envSp (dropOptionalBracket True envNodes)
+          in lowerBlockEnv SegParagraph bodyNodes acc0
         Just EnvQuote ->
           lowerBlockEnv SegBlockQuote (dropOptionalBracket True envNodes) acc0
         Just EnvList ->
@@ -1847,8 +1963,10 @@ lowerFloatNodes latexPol nodes acc = case nodes of
               lowerFloatNodes latexPol envNodes acc
             Just (EnvTable numSpecs) ->
               lowerTableEnv latexPol numSpecs envNodes acc
-            Just EnvProse ->
-              lowerFloatNodes latexPol envNodes acc
+            Just (EnvProse numSpecs) ->
+              let (_endSp, bodyNodes) =
+                    consumeUpToNBraceArgs numSpecs envSp (dropOptionalBracket True envNodes)
+              in lowerFloatNodes latexPol bodyNodes acc
             Just EnvList ->
               lowerListItems latexPol False envNodes acc
             Just EnvQuote ->

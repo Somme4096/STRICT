@@ -2466,6 +2466,29 @@ latexFrontendTests =
                  , assertBool "contains paper.tex" (any ("paper.tex" `isInfixOf`) found)
                  , assertBool "contains appendix.latex" (any ("appendix.latex" `isInfixOf`) found)
                  ]
+
+     , testPure "IEEEtran preamble \\newcommand with unmatched \\end/\\begin and minipage{\\linewidth} parse cleanly" $
+         let ieeeDoc =
+               T.unlines
+                 [ "\\documentclass[conference]{IEEEtran}"
+                 , "\\makeatletter"
+                 , "\\newcommand{\\linebreakand}{%"
+                 , "  \\end{@IEEEauthorhalign}"
+                 , "  \\hfill\\mbox{}\\par"
+                 , "  \\mbox{}\\hfill\\begin{@IEEEauthorhalign}"
+                 , "}"
+                 , "\\makeatother"
+                 , "\\begin{document}"
+                 , "\\title{HttpRouter}"
+                 , "\\section{Routing}"
+                 , "\\par\\addvspace{0.65\\baselineskip}\\noindent\\begin{minipage}{\\linewidth}"
+                 , "\\texttt{HttpRouter} validates incoming requests within 5ms."
+                 , "\\end{minipage}"
+                 , "\\raggedbottom"
+                 , "\\end{document}"
+                 ]
+             ieeeRep = analyzeDocument defaultPipelineConfig mockRepoSymbols "ieee.tex" ieeeDoc
+         in assertEq "0 diagnostics on IEEEtran macro & minipage" [] (map diagCode (frDiagnostics ieeeRep))
      ]
 
 -- =============================================================================
